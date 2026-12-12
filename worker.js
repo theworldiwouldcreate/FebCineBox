@@ -1,7 +1,11 @@
 /**
  * FebCineBox — Full Single-File Cloudflare Worker
- * Exact showbox.js engine preserved + Auto quota check on load & world switch,
- * clean layout, Xtream Codes API, single active-world add-on, and web lock.
+ * Includes:
+ * - Exact showbox.js engine + compact ORG < (720p & 1080p) rule
+ * - Remove button inside World Favorites modal cards
+ * - Balanced top-right header layout (world pills moved to top-right on wide screens)
+ * - Fixed add-on URL text wrapping inside the Catch setup box
+ * - Google Cast Web Sender integration in the Player tab
  */
 
 const TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
@@ -172,7 +176,7 @@ function decryptTripleDesCbcPkcs7(base64Cipher, keyStr, ivStr) {
 }
 
 // ============================================================================
-// SHOWBOX.JS ENGINE FUNCTIONS (UNCHANGED CORE + COMPACT ORG < 720P & 1080P)
+// SHOWBOX.JS ENGINE FUNCTIONS (UNCHANGED CORE)
 // ============================================================================
 export function resolveUiToken(rawInput = "") {
   const rawToken = String(rawInput || "").trim().replace(/^ui=/i, "");
@@ -1286,7 +1290,7 @@ export default {
     }
 
     // ========================================================================
-    // WEB LOCK CHECK FOR /api/* ROUTES (EXCEPT /api/lock/status & /api/lock/verify)
+    // WEB LOCK CHECK FOR /api/* ROUTES
     // ========================================================================
     if (path === "/api/lock/status" && request.method === "GET") {
       const locked = Boolean(getEffectiveWebPassword(state, env));
@@ -1610,6 +1614,7 @@ function renderFebCineBoxHtml(serverLockActive = false) {
   <title>FebCineBox</title>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/shaka-player/5.3.7/shaka-player.compiled.js"></script>
+  <script src="https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1"></script>
   <style>
     :root {
       --world-color: #9B8AFB;
@@ -1654,7 +1659,13 @@ function renderFebCineBoxHtml(serverLockActive = false) {
       position: sticky; top: 0; z-index: 40;
       background: var(--surface); border-bottom: 1.5px solid var(--border); padding: 10px 14px;
     }
-    .row-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+    .row-top {
+      display: flex; justify-content: space-between; align-items: center;
+      gap: 8px; margin-bottom: 8px; flex-wrap: wrap;
+    }
+    .top-right-group {
+      display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-left: auto;
+    }
     .brand-home-btn {
       display: inline-flex; align-items: center; gap: 8px; font-weight: 800; font-size: 1.02rem;
       background: transparent; border: none; color: var(--text); cursor: pointer; padding: 2px 4px; border-radius: 6px;
@@ -1669,7 +1680,7 @@ function renderFebCineBoxHtml(serverLockActive = false) {
     .btn-accent { background: var(--world-color); color: var(--world-ink); }
     .btn-sm { padding: 4px 8px; font-size: 0.72rem; white-space: nowrap; }
 
-    .strip { display: flex; gap: 7px; overflow-x: auto; padding-bottom: 4px; scrollbar-width: none; }
+    .strip { display: flex; gap: 7px; overflow-x: auto; scrollbar-width: none; }
     .strip::-webkit-scrollbar { display: none; }
     .pill {
       flex: 0 0 auto; display: inline-flex; align-items: center; gap: 6px;
@@ -1680,7 +1691,7 @@ function renderFebCineBoxHtml(serverLockActive = false) {
     .dot { width: 9px; height: 9px; border-radius: 50%; border: 1px solid #18181B; }
 
     .quota-strip {
-      margin-top: 8px; padding: 6px 10px; border-radius: var(--radius-sm);
+      margin-top: 6px; padding: 6px 10px; border-radius: var(--radius-sm);
       border: 1.5px solid var(--border); background: var(--world-soft);
       display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 0.74rem;
     }
@@ -1725,7 +1736,10 @@ function renderFebCineBoxHtml(serverLockActive = false) {
     .star-btn.on { background: var(--world-color); color: var(--world-ink); }
     .card-b { padding: 8px; display: flex; flex-direction: column; gap: 6px; flex: 1; }
     .title { font-weight: 800; font-size: 0.82rem; line-height: 1.25; }
-    .meta { font-family: 'JetBrains Mono', monospace; font-size: 0.68rem; color: var(--muted); }
+    .meta {
+      font-family: 'JetBrains Mono', monospace; font-size: 0.68rem; color: var(--muted);
+      overflow-wrap: anywhere; word-break: break-word;
+    }
 
     .detail-page, .player-box, .catch-card {
       background: var(--surface); border: 1.5px solid var(--border); border-radius: var(--radius);
@@ -1762,6 +1776,10 @@ function renderFebCineBoxHtml(serverLockActive = false) {
       font-size: 0.72rem; font-weight: 700; cursor: pointer;
     }
     .q-btn.active { background: var(--world-color); color: var(--world-ink); }
+
+    google-cast-launcher {
+      display: inline-block; width: 22px; height: 22px; vertical-align: middle; cursor: pointer;
+    }
 
     .bottom-nav {
       position: fixed; bottom: 0; left: 0; right: 0; z-index: 40; height: 56px;
@@ -1807,13 +1825,15 @@ function renderFebCineBoxHtml(serverLockActive = false) {
         </button>
         <span class="pill active" id="activeWorldTag" style="padding:2px 8px; font-size:0.7rem;">Main World</span>
       </div>
-      <div style="display:flex; gap:6px;">
+
+      <!-- Cookie World pills & action buttons placed on the top right -->
+      <div class="top-right-group">
+        <div class="strip" id="worldStrip"></div>
         <button class="btn btn-sm" id="openFavsBtn">★ Favorites (<span id="favCount">0</span>)</button>
         <button class="btn btn-sm" id="themeBtn">Dark</button>
         <button class="btn btn-sm btn-accent" id="openWorldsBtn">+ Worlds</button>
       </div>
     </div>
-    <div class="strip" id="worldStrip"></div>
     <div class="quota-strip">
       <div class="q-summary"><strong id="qWorldName">Main World</strong>: <span id="qStatusText">Checking...</span></div>
       <div class="q-track"><div class="q-fill" id="qFill"></div></div>
@@ -1878,7 +1898,12 @@ function renderFebCineBoxHtml(serverLockActive = false) {
             <div id="playerTitle" style="font-weight:800;">No stream loaded</div>
             <div id="playerMeta" class="meta">Catch a title first, then play from Catch</div>
           </div>
-          <a id="extPlayerBtn" class="btn btn-sm btn-accent" href="#" target="_blank">External MKV Player</a>
+          <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+            <button class="btn btn-sm" id="googleCastBtn" title="Cast current stream to Google Cast">
+              <google-cast-launcher></google-cast-launcher> Google Cast
+            </button>
+            <a id="extPlayerBtn" class="btn btn-sm btn-accent" href="#" target="_blank">External MKV Player</a>
+          </div>
         </div>
         <div class="q-row" id="qualityBar"></div>
         <div class="q-row">
@@ -1998,11 +2023,54 @@ function renderFebCineBoxHtml(serverLockActive = false) {
     let editingWorldId = null;
     let bulkStopFlag = false;
     let quotaReqSeq = 0;
+    let currentPlayingStream = { url: "", title: "", poster: "" };
 
     const getWorld = () => state.cookies.find(c => c.id === state.activeCookieId) || state.cookies[0];
     const closeModal = (id) => document.getElementById(id).classList.remove("open");
     const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     const getLockToken = () => sessionStorage.getItem("fcb_lock_pass") || "";
+
+    // Google Cast SDK initialization
+    window.__onGCastApiAvailable = function(isAvailable) {
+      if (!isAvailable || !window.cast || !window.chrome?.cast) return;
+      cast.framework.CastContext.getInstance().setOptions({
+        receiverApplicationId: chrome.cast.media.DEFAULT_MEDIA_RECEIVER_APP_ID,
+        autoJoinPolicy: chrome.cast.AutoJoinPolicy.ORIGIN_SCOPED
+      });
+    };
+
+    document.getElementById("googleCastBtn").onclick = async () => {
+      if (!currentPlayingStream.url) {
+        setBanner("Load a stream in Player first before casting.", "error");
+        return;
+      }
+      if (!window.cast?.framework) {
+        setBanner("Google Cast requires Chrome on desktop/Android with a Cast device on Wi-Fi.", "error");
+        return;
+      }
+      try {
+        const ctx = cast.framework.CastContext.getInstance();
+        await ctx.requestSession();
+        const session = ctx.getCurrentSession();
+        if (!session) return;
+        const isHls = currentPlayingStream.url.toLowerCase().includes(".m3u8");
+        const mediaInfo = new chrome.cast.media.MediaInfo(
+          currentPlayingStream.url,
+          isHls ? "application/x-mpegurl" : "video/mp4"
+        );
+        const meta = new chrome.cast.media.GenericMediaMetadata();
+        meta.title = currentPlayingStream.title || "FebCineBox";
+        if (currentPlayingStream.poster) {
+          meta.images = [new chrome.cast.Image(currentPlayingStream.poster)];
+        }
+        mediaInfo.metadata = meta;
+        const req = new chrome.cast.media.LoadRequest(mediaInfo);
+        await session.loadMedia(req);
+        setBanner(\`Casting "\${currentPlayingStream.title}" to Google Cast.\`, "ok");
+      } catch (err) {
+        setBanner(\`Cast failed: \${err?.message || err}\`, "error");
+      }
+    };
 
     function authHeaders(extra = {}) {
       const h = { ...extra };
@@ -2517,6 +2585,7 @@ function renderFebCineBoxHtml(serverLockActive = false) {
 
       const chosen = rec.links[idx];
       if (!chosen) return;
+      currentPlayingStream = { url: chosen.url, title: rec.label, poster: rec.poster || "" };
       document.getElementById("extPlayerBtn").href = chosen.url;
 
       const video = document.getElementById("video");
@@ -2613,12 +2682,12 @@ function renderFebCineBoxHtml(serverLockActive = false) {
       });
     }
 
-    async function toggleFav(item) {
-      const w = getWorld();
+    async function toggleFav(item, targetCookieId = null) {
+      const wId = targetCookieId || getWorld().id;
       const res = await fetch("/api/favorites/toggle", {
         method: "POST",
         headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ item, cookieId: w.id })
+        body: JSON.stringify({ item, cookieId: wId })
       });
       const data = await res.json();
       if (data.vaultFavorites) state.vaultFavorites = data.vaultFavorites;
@@ -2654,13 +2723,25 @@ function renderFebCineBoxHtml(serverLockActive = false) {
         const card = document.createElement("div");
         card.className = "card";
         card.innerHTML = \`
-          <div class="poster">\${item.poster ? \`<img src="\${item.poster}">\` : ""}</div>
+          <div class="poster">
+            \${item.poster ? \`<img src="\${item.poster}">\` : ""}
+            <button class="star-btn on" title="Remove from Favorites">★</button>
+          </div>
           <div class="card-b">
             <div class="title">\${item.title}</div>
-            <button class="btn btn-sm \${isCurrent ? "btn-accent" : ""}">\${isCurrent ? "Catch" : "Switch to " + targetW.name}</button>
+            <div style="display:flex; gap:5px; margin-top:auto;">
+              <button class="btn btn-sm \${isCurrent ? "btn-accent" : ""}" style="flex:1;" data-act>\${isCurrent ? "Catch" : "Switch"}</button>
+              <button class="btn btn-sm" data-rem>Remove</button>
+            </div>
           </div>
         \`;
-        card.querySelector("button").onclick = async () => {
+        const removeFav = async () => {
+          await toggleFav(item, targetW.id);
+          renderFavModal();
+        };
+        card.querySelector(".star-btn").onclick = removeFav;
+        card.querySelector("[data-rem]").onclick = removeFav;
+        card.querySelector("[data-act]").onclick = async () => {
           if (!isCurrent) {
             await switchWorld(targetW.id);
             renderFavModal();
