@@ -2,11 +2,11 @@
  * FebCineBox — Full Single-File Cloudflare Worker
  * Includes:
  * - Exact showbox.js engine + compact ORG < (720p & 1080p) rule
+ * - Password Web Lock protecting the web UI & /api/* routes (editable in-app or via env.WEB_PASSWORD)
  * - Cache-only workflow (no auto-play on catch; play from Catch tab)
  * - Bulk Season Episode Range Caching (From Ep -> To Ep) with 4.5s delay between episodes
- * - Per-catch Quality Mode selector (Standard 720p HLS vs High Quality 1080p)
- * - Xtream Codes API (/player_api.php) with quality-separated series so 720p & 1080p both show
- * - Masked Xtream credentials after Save with Copy Server / Copy User / Copy Pass buttons
+ * - Single Stremio/Nuvio Add-on link (/manifest.json & /stream/:type/:id.json) reflecting ONLY the active Cookie World's cache
+ * - Xtream Codes API (/player_api.php, /movie/..., /series/...) with quality-separated series
  */
 
 const TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
@@ -23,7 +23,7 @@ const WORKING_HEADERS = {
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, X-Vault-Password",
+  "Access-Control-Allow-Headers": "Content-Type, X-Vault-Password, X-Web-Lock",
 };
 
 const DEFAULT_COOKIES = [
@@ -724,13 +724,6 @@ function isCamOrJunk(stream) {
   return /\b(CAM|HDCAM|TS|TELESYNC|TC|SCR|SCREENER|SAMPLE)\b/.test(hay);
 }
 
-/**
- * Stream Selection Rules:
- * - If an ORG link is smaller in size than BOTH 720p and 1080p links, cache ONLY that ORG link.
- * - For series episodes:
- *   - Default (prefer1080pSeries = false): favors 720p HLS (with 1080p HLS fallback).
- *   - High Quality mode (prefer1080pSeries = true): caches 1080p HLS/clean + 720p HLS.
- */
 export function selectStreamsForCache(allStreams, mediaType = "movie", opts = {}) {
   if (!Array.isArray(allStreams) || allStreams.length === 0) return [];
 
@@ -754,7 +747,6 @@ export function selectStreamsForCache(allStreams, mediaType = "movie", opts = {}
     .sort(bySizeAsc)[0];
   const chosen1080 = hls1080 || any1080 || null;
 
-  // Rule: If an ORG link is smaller than BOTH 720p and 1080p links, cache ONLY the ORG link
   const smallestOrg = valid
     .filter((s) => getQualityLabel(s) === "ORG")
     .sort(bySizeAsc)[0];
@@ -782,7 +774,6 @@ export function selectStreamsForCache(allStreams, mediaType = "movie", opts = {}
       addUnique(chosen1080);
       addUnique(chosen720);
     } else {
-      // Mostly 720p HLS for series episodes unless High Quality is selected
       addUnique(chosen720);
       if (!chosen720) addUnique(chosen1080);
     }
@@ -800,7 +791,6 @@ export function selectStreamsForCache(allStreams, mediaType = "movie", opts = {}
     return picks.slice(0, 2);
   }
 
-  // Movie selection: 1080p HLS + 720p HLS
   addUnique(chosen1080);
   addUnique(chosen720);
 
@@ -815,9 +805,9 @@ export function selectStreamsForCache(allStreams, mediaType = "movie", opts = {}
 }
 
 // ============================================================================
-// KV STATE, XTREAM CODES API (/player_api.php) & STREAM REDIRECTS
+// KV STATE, WEB LOCK, XTREAM CODES API & SINGLE STREMIO/NUVIO ADD-ON
 // ============================================================================
-async function getAppState(kv) {
+async function getAppState(kv, env) {
   const saved = kv ? await kv.get("app:state", { type: "json" }) : null;
   const cookies =
     Array.isArray(saved?.cookies) && saved.cookies.length > 0 ? saved.cookies : DEFAULT_COOKIES;
@@ -829,11 +819,28 @@ async function getAppState(kv) {
     username: String(saved?.xtream?.username || DEFAULT_XTREAM.username),
     password: String(saved?.xtream?.password || DEFAULT_XTREAM.password),
   };
-  return { cookies, activeCookieId, vaultFavorites, xtream };
+  const webLockPassword = String(
+    (env && env.WEB_PASSWORD) || saved?.webLockPassword || ""
+  ).trim();
+  return { cookies, activeCookieId, vaultFavorites, xtream, webLockPassword };
 }
 
 async function saveAppState(kv, state) {
   if (kv) await kv.put("app:state", JSON.stringify(state));
+}
+
+function getEffectiveWebPassword(state, env) {
+  return String((env && env.WEB_PASSWORD) || state?.webLockPassword || "").trim();
+}
+
+function isWebAuthorized(request, state, env) {
+  const required = getEffectiveWebPassword(state, env);
+  if (!required) return true;
+  const provided =
+    request.headers.get("X-Web-Lock") ||
+    new URL(request.url).searchParams.get("lock_pass") ||
+    "";
+  return provided === required;
 }
 
 function cacheKeyFor(cookieId, mediaType, id) {
@@ -900,8 +907,6 @@ function authenticateXtream(state, username, password) {
   return specificVault || null;
 }
 
-// Separate Xtream Series per quality tier (e.g., "Gravity Falls [720p]" and "Gravity Falls [1080p]")
-// so Xtream clients never collapse or drop qualities due to identical episode_num values.
 function buildXtreamCatalog(cachedItems) {
   const vodStreams = [];
   const seriesMap = new Map();
@@ -1103,6 +1108,75 @@ export default {
     }
 
     const kv = getKv(env);
+    const state = await getAppState(kv, env);
+
+    // ========================================================================
+    // SINGLE STREMIO / NUVIO ADD-ON ENDPOINT (REFLECTS ACTIVE COOKIE WORLD ONLY)
+    // ========================================================================
+    if (path === "/manifest.json" && request.method === "GET") {
+      const world = state.cookies.find((c) => c.id === state.activeCookieId) || state.cookies[0];
+      return jsonResponse({
+        id: "org.febcinebox.active.addon",
+        version: "1.0.0",
+        name: `FebCineBox · ${world?.name || "Main World"}`,
+        description: "Single add-on link serving only the currently active Cookie World's cached streams",
+        resources: ["stream"],
+        types: ["movie", "series"],
+        idPrefixes: ["tt", "tmdb"],
+        catalogs: [],
+      });
+    }
+
+    const addonStreamMatch = path.match(/^\/stream\/(movie|series)\/(.+)\.json$/);
+    if (addonStreamMatch && request.method === "GET") {
+      const stremioType = addonStreamMatch[1];
+      const rawId = decodeURIComponent(addonStreamMatch[2]);
+      const parts = rawId.split(":");
+      const baseId = parts[0];
+      const reqSeason = stremioType === "series" ? Number(parts[1]) || null : null;
+      const reqEpisode = stremioType === "series" ? Number(parts[2]) || null : null;
+
+      // Resolve incoming IMDb or TMDB id to TMDB id for matching active vault's cached items
+      let targetTmdbId = baseId.startsWith("tmdb:") ? baseId.replace("tmdb:", "") : "";
+      if (!targetTmdbId && /^\d+$/.test(baseId)) targetTmdbId = baseId;
+      if (!targetTmdbId && baseId.startsWith("tt")) {
+        const findRes = await fetch(
+          `${TMDB_BASE_URL}/find/${encodeURIComponent(baseId)}?api_key=${TMDB_API_KEY}&external_source=imdb_id`
+        ).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+        const hit = stremioType === "series" ? findRes?.tv_results?.[0] : findRes?.movie_results?.[0];
+        if (hit?.id) targetTmdbId = String(hit.id);
+      }
+
+      // Strictly read ONLY from the currently active Cookie World's KV cache
+      const activeCached = await listCachedForCookie(kv, state.activeCookieId);
+      const matchingRecords = activeCached.filter((rec) => {
+        const sameId =
+          (targetTmdbId && String(rec.tmdbId) === String(targetTmdbId)) ||
+          (baseId.startsWith("tt") && rec.imdbId && rec.imdbId === baseId);
+        if (!sameId) return false;
+        if (stremioType === "movie") return rec.type === "movie";
+        return (
+          rec.type === "series" &&
+          (!reqSeason || Number(rec.season) === reqSeason) &&
+          (!reqEpisode || Number(rec.episode) === reqEpisode)
+        );
+      });
+
+      const streams = [];
+      for (const rec of matchingRecords) {
+        const minsLeft = Math.max(1, Math.ceil(((rec.expiresAt || Date.now()) - Date.now()) / 60000));
+        for (const lnk of rec.links || []) {
+          if (!lnk?.url) continue;
+          streams.push({
+            name: `${rec.cookieName} · ${lnk.quality}`,
+            title: `${rec.label}\n${lnk.quality} · ${lnk.size} · ${minsLeft}m left`,
+            url: lnk.url,
+          });
+        }
+      }
+
+      return jsonResponse({ streams });
+    }
 
     // ========================================================================
     // XTREAM CODES API ENDPOINT (/player_api.php)
@@ -1112,9 +1186,7 @@ export default {
       const password = url.searchParams.get("password") || "";
       const action = url.searchParams.get("action") || "";
 
-      const state = await getAppState(kv);
       const world = authenticateXtream(state, username, password);
-
       if (!world) {
         return jsonResponse({ user_info: { auth: 0, status: "Disabled" } }, 200);
       }
@@ -1154,15 +1226,12 @@ export default {
       if (action === "get_live_categories" || action === "get_live_streams") {
         return jsonResponse([]);
       }
-
       if (action === "get_vod_categories") {
         return jsonResponse([{ category_id: "1", category_name: `${world.name} Movies`, parent_id: 0 }]);
       }
-
       if (action === "get_vod_streams") {
         return jsonResponse(vodStreams);
       }
-
       if (action === "get_vod_info") {
         const vodId = String(url.searchParams.get("vod_id") || "");
         const hit = vodStreams.find((v) => String(v.stream_id) === vodId);
@@ -1186,16 +1255,13 @@ export default {
           },
         });
       }
-
       if (action === "get_series_categories") {
         return jsonResponse([{ category_id: "2", category_name: `${world.name} Series`, parent_id: 0 }]);
       }
-
       if (action === "get_series") {
         const list = Array.from(seriesMap.values()).map(({ episodesBySeason, ...rest }) => rest);
         return jsonResponse(list);
       }
-
       if (action === "get_series_info") {
         const seriesId = Number(url.searchParams.get("series_id") || 0);
         const sObj = seriesMap.get(seriesId);
@@ -1209,43 +1275,74 @@ export default {
         }));
         return jsonResponse({ seasons, info, episodes: episodesBySeason });
       }
-
       return jsonResponse([]);
     }
 
-    // ========================================================================
-    // XTREAM VOD & SERIES STREAM REDIRECT (/movie/:u/:p/:id.:ext & /series/:u/:p/:id.:ext)
-    // ========================================================================
     const xtreamPlayMatch = path.match(/^\/(movie|series)\/([^/]+)\/([^/]+)\/(\d+)(?:\.[a-z0-9]+)?$/i);
     if (xtreamPlayMatch) {
       const username = decodeURIComponent(xtreamPlayMatch[2]);
       const password = decodeURIComponent(xtreamPlayMatch[3]);
       const streamId = xtreamPlayMatch[4];
-
-      const state = await getAppState(kv);
       const world = authenticateXtream(state, username, password);
       if (!world) return new Response("Unauthorized", { status: 401 });
-
       const cachedItems = await listCachedForCookie(kv, world.id);
       const { streamLookup } = buildXtreamCatalog(cachedItems);
       const hit = streamLookup.get(streamId);
       if (!hit?.url) return new Response("Stream expired or not found", { status: 404 });
-
       return Response.redirect(hit.url, 302);
     }
 
     // ========================================================================
-    // APP STATE & SETTINGS ENDPOINTS
+    // WEB LOCK CHECK FOR /api/* ROUTES (EXCEPT /api/lock/status & /api/lock/verify)
+    // ========================================================================
+    if (path === "/api/lock/status" && request.method === "GET") {
+      const locked = Boolean(getEffectiveWebPassword(state, env));
+      return jsonResponse({ locked, unlocked: isWebAuthorized(request, state, env) });
+    }
+
+    if (path === "/api/lock/verify" && request.method === "POST") {
+      const { password } = await request.json().catch(() => ({}));
+      const required = getEffectiveWebPassword(state, env);
+      if (!required || String(password || "") === required) {
+        return jsonResponse({ ok: true, unlocked: true });
+      }
+      return jsonResponse({ ok: false, error: "Incorrect web lock password." }, 401);
+    }
+
+    if (path.startsWith("/api/")) {
+      if (!isWebAuthorized(request, state, env)) {
+        return jsonResponse({ error: "Web lock password required" }, 401);
+      }
+    }
+
+    // ========================================================================
+    // PROTECTED APP STATE & ENGINE ROUTES
     // ========================================================================
     if (path === "/api/state" && request.method === "GET") {
-      const state = await getAppState(kv);
       const cached = await listCachedForCookie(kv, state.activeCookieId);
-      return jsonResponse({ ...state, cached, kvConnected: Boolean(kv) });
+      return jsonResponse({
+        cookies: state.cookies,
+        activeCookieId: state.activeCookieId,
+        vaultFavorites: state.vaultFavorites,
+        xtream: state.xtream,
+        webLockEnabled: Boolean(getEffectiveWebPassword(state, env)),
+        cached,
+        kvConnected: Boolean(kv),
+      });
+    }
+
+    if (path === "/api/lock/password" && request.method === "PUT") {
+      const { password } = await request.json().catch(() => ({}));
+      if (env && env.WEB_PASSWORD) {
+        return jsonResponse({ ok: false, error: "WEB_PASSWORD is managed in Worker environment variables." }, 400);
+      }
+      state.webLockPassword = String(password || "").trim();
+      await saveAppState(kv, state);
+      return jsonResponse({ ok: true, webLockEnabled: Boolean(state.webLockPassword) });
     }
 
     if (path === "/api/xtream" && request.method === "PUT") {
       const { username, password } = await request.json();
-      const state = await getAppState(kv);
       if (String(username || "").trim()) state.xtream.username = String(username).trim();
       if (String(password || "").trim()) state.xtream.password = String(password).trim();
       await saveAppState(kv, state);
@@ -1254,7 +1351,6 @@ export default {
 
     if (path === "/api/cookies" && request.method === "PUT") {
       const body = await request.json();
-      const state = await getAppState(kv);
       if (Array.isArray(body.cookies) && body.cookies.length > 0) {
         const existingById = new Map(state.cookies.map((c) => [c.id, c.uiCookie]));
         state.cookies = body.cookies.map((c) => ({
@@ -1274,7 +1370,6 @@ export default {
 
     if (path === "/api/cookies/meta" && request.method === "PATCH") {
       const { cookieId, name, color } = await request.json();
-      const state = await getAppState(kv);
       const target = state.cookies.find((c) => c.id === cookieId);
       if (!target) return jsonResponse({ error: "World not found" }, 404);
       if (String(name || "").trim()) target.name = String(name).trim();
@@ -1287,7 +1382,6 @@ export default {
 
     if (path === "/api/cookies/active" && request.method === "POST") {
       const { activeCookieId } = await request.json();
-      const state = await getAppState(kv);
       if (activeCookieId && state.cookies.some((c) => c.id === activeCookieId)) {
         state.activeCookieId = activeCookieId;
         await saveAppState(kv, state);
@@ -1298,7 +1392,6 @@ export default {
 
     if (path === "/api/cookies/quota" && request.method === "POST") {
       const body = await request.json().catch(() => ({}));
-      const state = await getAppState(kv);
       const target = state.cookies.find((c) => c.id === body.cookieId) || state.cookies[0];
       const q = await inspectCookieQuota(target?.uiCookie);
       return jsonResponse({ ok: true, quota: q });
@@ -1307,7 +1400,6 @@ export default {
     if (path === "/api/favorites/toggle" && request.method === "POST") {
       const body = await request.json();
       const item = body?.item;
-      const state = await getAppState(kv);
       const cookieId = body?.cookieId || state.activeCookieId;
       if (!item?.tmdbId) return jsonResponse({ error: "Invalid item" }, 400);
 
@@ -1370,7 +1462,6 @@ export default {
       return jsonResponse({ imdbId: ext.imdbId || "" });
     }
 
-    // Catch-only endpoint (no auto-play; supports prefer1080pSeries & compact ORG rule)
     if (path === "/api/engine/catch" && request.method === "POST") {
       const body = await request.json();
       const {
@@ -1385,7 +1476,6 @@ export default {
         ossGroup = null,
       } = body;
 
-      const state = await getAppState(kv);
       const world =
         state.cookies.find((c) => c.id === cookieId) ||
         state.cookies.find((c) => c.id === state.activeCookieId) ||
@@ -1512,13 +1602,13 @@ export default {
       return await proxySubtitleAsVtt(subUrl);
     }
 
-    return new Response(renderFebCineBoxHtml(), {
+    return new Response(renderFebCineBoxHtml(Boolean(getEffectiveWebPassword(state, env))), {
       headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
     });
   },
 };
 
-function renderFebCineBoxHtml() {
+function renderFebCineBoxHtml(serverLockActive = false) {
   return `<!DOCTYPE html>
 <html lang="en" data-theme="light">
 <head>
@@ -1555,6 +1645,18 @@ function renderFebCineBoxHtml() {
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { font-family: 'Plus Jakarta Sans', sans-serif; background: var(--bg); color: var(--text); padding-bottom: 78px; }
+
+    /* Password Lock Overlay */
+    .lock-screen {
+      position: fixed; inset: 0; z-index: 100; background: var(--bg);
+      display: none; align-items: center; justify-content: center; padding: 16px;
+    }
+    .lock-screen.open { display: flex; }
+    .lock-card {
+      width: 100%; max-width: 380px; background: var(--surface);
+      border: 1.5px solid var(--border); border-radius: var(--radius);
+      box-shadow: var(--shadow); padding: 18px; display: grid; gap: 10px;
+    }
 
     .topbar {
       position: sticky; top: 0; z-index: 40;
@@ -1683,6 +1785,20 @@ function renderFebCineBoxHtml() {
   </style>
 </head>
 <body>
+  <!-- PASSWORD LOCK SCREEN -->
+  <div class="lock-screen" id="lockScreen">
+    <div class="lock-card">
+      <div style="display:flex; align-items:center; gap:8px;">
+        <span class="brand-sq"></span>
+        <strong style="font-size:1.05rem;">FebCineBox Locked</strong>
+      </div>
+      <p class="meta" style="font-size:0.75rem;">Enter password to unlock cookies, vaults, and catches.</p>
+      <input class="input" type="password" id="lockPassInput" placeholder="Web lock password" autocomplete="off" />
+      <button class="btn btn-accent" id="unlockBtn">Unlock</button>
+      <div class="meta" id="lockErrorMsg" style="color:#B91C1C;"></div>
+    </div>
+  </div>
+
   <header class="topbar">
     <div class="row-top">
       <div style="display:flex; align-items:center; gap:6px;">
@@ -1776,25 +1892,35 @@ function renderFebCineBoxHtml() {
     </section>
 
     <section id="tabCached" style="display:none;">
-      <!-- XTREAM CODES TV SETUP BOX (HIDDEN CREDENTIALS AFTER SAVE + ONE-TAP COPY) -->
+      <!-- SINGLE STREMIO/NUVIO ADD-ON + XTREAM CODES TV SETUP -->
       <div class="catch-card" style="background:var(--world-soft);">
         <div class="row-top" style="margin-bottom:6px;">
-          <strong style="font-size:0.86rem;">Xtream TV Server (Movies & Series VOD)</strong>
+          <strong style="font-size:0.86rem;">Add-on & Xtream TV Links</strong>
           <div style="display:flex; gap:5px; flex-wrap:wrap;">
-            <button class="btn btn-sm btn-accent" id="copyXtreamServerBtn">Copy Server</button>
+            <button class="btn btn-sm btn-accent" id="copyAddonManifestBtn">Copy Add-on Link</button>
+            <button class="btn btn-sm" id="copyXtreamServerBtn">Copy Xtream Server</button>
             <button class="btn btn-sm" id="copyXtreamUserBtn">Copy User</button>
             <button class="btn btn-sm" id="copyXtreamPassBtn">Copy Pass</button>
-            <button class="btn btn-sm" id="editXtreamToggleBtn">Edit</button>
+            <button class="btn btn-sm" id="editXtreamToggleBtn">Edit Xtream</button>
+            <button class="btn btn-sm" id="setWebLockBtn">Web Lock</button>
           </div>
         </div>
         <div class="meta">
-          Server (HTTPS ON): <strong id="xtreamHostLabel"></strong> · Login: <strong>•••••••• / ••••••••</strong>
+          Add-on (follows active world only): <strong id="addonManifestLabel"></strong>
+        </div>
+        <div class="meta" style="margin-top:3px;">
+          Xtream Server (HTTPS ON): <strong id="xtreamHostLabel"></strong> · Login: <strong>•••••••• / ••••••••</strong>
         </div>
 
         <div id="xtreamEditForm" style="display:none; margin-top:8px; grid-template-columns:1fr 1fr auto; gap:6px; align-items:center;">
           <input class="input" id="xtreamUserInput" placeholder="Username" style="padding:6px 8px; font-size:0.76rem;" />
           <input class="input" type="password" id="xtreamPassInput" placeholder="Password" style="padding:6px 8px; font-size:0.76rem;" />
           <button class="btn btn-sm btn-accent" id="saveXtreamBtn">Save</button>
+        </div>
+
+        <div id="webLockForm" style="display:none; margin-top:8px; grid-template-columns:1fr auto; gap:6px; align-items:center;">
+          <input class="input" type="password" id="newWebLockInput" placeholder="New web lock password (blank to disable)" style="padding:6px 8px; font-size:0.76rem;" />
+          <button class="btn btn-sm btn-accent" id="saveWebLockBtn">Save Lock</button>
         </div>
       </div>
 
@@ -1858,6 +1984,7 @@ function renderFebCineBoxHtml() {
   </div>
 
   <script>
+    const SERVER_LOCK_ACTIVE = ${serverLockActive ? "true" : "false"};
     let state = {
       cookies: [],
       activeCookieId: "world",
@@ -1876,6 +2003,14 @@ function renderFebCineBoxHtml() {
     const getWorld = () => state.cookies.find(c => c.id === state.activeCookieId) || state.cookies[0];
     const closeModal = (id) => document.getElementById(id).classList.remove("open");
     const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    const getLockToken = () => sessionStorage.getItem("fcb_lock_pass") || "";
+
+    function authHeaders(extra = {}) {
+      const h = { ...extra };
+      const lp = getLockToken();
+      if (lp) h["X-Web-Lock"] = lp;
+      return h;
+    }
 
     function setBanner(msg, mode = "loading") {
       const el = document.getElementById("statusBanner");
@@ -1893,9 +2028,14 @@ function renderFebCineBoxHtml() {
       }
     }
 
-    document.getElementById("copyXtreamServerBtn").onclick = () => copyText(location.host, "Xtream Server Address");
-    document.getElementById("copyXtreamUserBtn").onclick = () => copyText(state.xtream?.username || "febcinebox", "Xtream Username");
-    document.getElementById("copyXtreamPassBtn").onclick = () => copyText(state.xtream?.password || "123456", "Xtream Password");
+    document.getElementById("copyAddonManifestBtn").onclick = () =>
+      copyText(\`\${location.origin}/manifest.json\`, "Single Stremio/Nuvio Add-on Link");
+    document.getElementById("copyXtreamServerBtn").onclick = () =>
+      copyText(location.host, "Xtream Server Address");
+    document.getElementById("copyXtreamUserBtn").onclick = () =>
+      copyText(state.xtream?.username || "febcinebox", "Xtream Username");
+    document.getElementById("copyXtreamPassBtn").onclick = () =>
+      copyText(state.xtream?.password || "123456", "Xtream Password");
 
     document.getElementById("editXtreamToggleBtn").onclick = () => {
       const form = document.getElementById("xtreamEditForm");
@@ -1916,20 +2056,74 @@ function renderFebCineBoxHtml() {
       }
       const res = await fetch("/api/xtream", {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ username, password })
       }).then(r => r.json()).catch(() => null);
 
       if (res?.ok) {
         state.xtream = res.xtream;
         localStorage.setItem("fcb_local_state", JSON.stringify(state));
-        // Hide credentials immediately on Save
         document.getElementById("xtreamUserInput").value = "";
         document.getElementById("xtreamPassInput").value = "";
         document.getElementById("xtreamEditForm").style.display = "none";
         setBanner("Saved Xtream Login (hidden). Use Copy User / Copy Pass to paste on TV.", "ok");
       }
     };
+
+    document.getElementById("setWebLockBtn").onclick = () => {
+      const f = document.getElementById("webLockForm");
+      f.style.display = f.style.display === "grid" ? "none" : "grid";
+    };
+
+    document.getElementById("saveWebLockBtn").onclick = async () => {
+      const password = document.getElementById("newWebLockInput").value.trim();
+      const res = await fetch("/api/lock/password", {
+        method: "PUT",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ password })
+      }).then(r => r.json()).catch(() => null);
+      if (res?.ok) {
+        if (password) sessionStorage.setItem("fcb_lock_pass", password);
+        else sessionStorage.removeItem("fcb_lock_pass");
+        document.getElementById("newWebLockInput").value = "";
+        document.getElementById("webLockForm").style.display = "none";
+        setBanner(password ? "Web lock password updated." : "Web lock password cleared.", "ok");
+      } else if (res?.error) {
+        setBanner(res.error, "error");
+      }
+    };
+
+    async function ensureUnlocked() {
+      if (!SERVER_LOCK_ACTIVE) return true;
+      const saved = getLockToken();
+      if (saved) {
+        const check = await fetch("/api/lock/status", { headers: authHeaders() })
+          .then(r => r.json()).catch(() => null);
+        if (check?.unlocked) return true;
+      }
+      const screen = document.getElementById("lockScreen");
+      screen.classList.add("open");
+      return await new Promise((resolve) => {
+        const submit = async () => {
+          const val = document.getElementById("lockPassInput").value.trim();
+          const res = await fetch("/api/lock/verify", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ password: val })
+          }).then(r => r.json()).catch(() => null);
+          if (res?.ok && res.unlocked) {
+            sessionStorage.setItem("fcb_lock_pass", val);
+            document.getElementById("lockErrorMsg").textContent = "";
+            screen.classList.remove("open");
+            resolve(true);
+          } else {
+            document.getElementById("lockErrorMsg").textContent = res?.error || "Wrong password";
+          }
+        };
+        document.getElementById("unlockBtn").onclick = submit;
+        document.getElementById("lockPassInput").onkeydown = (e) => { if (e.key === "Enter") submit(); };
+      });
+    }
 
     function getContrastInk(hex) {
       const clean = String(hex || "#9B8AFB").replace("#", "");
@@ -1955,6 +2149,7 @@ function renderFebCineBoxHtml() {
       document.getElementById("cachedCount").textContent = (state.cached || []).length;
       document.getElementById("storageBadge").textContent = state.kvConnected ? "Server KV Synced" : "Browser LocalStorage";
       document.getElementById("xtreamHostLabel").textContent = location.host;
+      document.getElementById("addonManifestLabel").textContent = \`\${location.origin}/manifest.json\`;
     }
 
     document.getElementById("brandHomeBtn").onclick = () => {
@@ -1971,13 +2166,20 @@ function renderFebCineBoxHtml() {
       document.documentElement.setAttribute("data-theme", savedTheme);
       document.getElementById("themeBtn").textContent = savedTheme === "dark" ? "Light" : "Dark";
 
+      const unlocked = await ensureUnlocked();
+      if (!unlocked) return;
+
       const localBackup = localStorage.getItem("fcb_local_state");
       if (localBackup) {
         try { state = { ...state, ...JSON.parse(localBackup) }; } catch {}
       }
 
       try {
-        const res = await fetch("/api/state");
+        const res = await fetch("/api/state", { headers: authHeaders() });
+        if (res.status === 401) {
+          sessionStorage.removeItem("fcb_lock_pass");
+          return boot();
+        }
         const remote = await res.json();
         if (remote?.cookies?.length) state = remote;
       } catch {}
@@ -2009,10 +2211,10 @@ function renderFebCineBoxHtml() {
       localStorage.setItem("fcb_local_state", JSON.stringify(state));
       await fetch("/api/cookies/active", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ activeCookieId: id })
       }).catch(() => {});
-      const res = await fetch("/api/state").catch(() => null);
+      const res = await fetch("/api/state", { headers: authHeaders() }).catch(() => null);
       if (res?.ok) state = await res.json();
       renderWorldStrip();
       applyTheme();
@@ -2025,7 +2227,7 @@ function renderFebCineBoxHtml() {
       document.getElementById("qStatusText").textContent = "Checking...";
       const res = await fetch("/api/cookies/quota", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ cookieId: w.id })
       });
       const data = await res.json();
@@ -2048,7 +2250,7 @@ function renderFebCineBoxHtml() {
       const u = new URL("/api/tmdb/catalog", location.origin);
       u.searchParams.set("endpoint", endpoint);
       if (q) u.searchParams.set("q", q);
-      const data = await (await fetch(u)).json();
+      const data = await (await fetch(u, { headers: authHeaders() })).json();
       catalog = data.results || [];
       renderCatalog();
     }
@@ -2090,7 +2292,7 @@ function renderFebCineBoxHtml() {
       detail.style.display = "block";
       detail.innerHTML = \`<strong>Loading \${item.title} details...</strong>\`;
 
-      const data = await (await fetch(\`/api/tmdb/tv/\${item.tmdbId}\`)).json();
+      const data = await (await fetch(\`/api/tmdb/tv/\${item.tmdbId}\`, { headers: authHeaders() })).json();
       activeSeriesDetail = {
         ...item,
         overview: data.overview || item.overview || "",
@@ -2103,7 +2305,7 @@ function renderFebCineBoxHtml() {
 
     async function renderSeriesDetail(seasonNumber) {
       const detail = document.getElementById("seriesDetailView");
-      const epRes = await (await fetch(\`/api/tmdb/tv/\${activeSeriesDetail.tmdbId}/season/\${seasonNumber}\`)).json();
+      const epRes = await (await fetch(\`/api/tmdb/tv/\${activeSeriesDetail.tmdbId}/season/\${seasonNumber}\`, { headers: authHeaders() })).json();
       const episodes = epRes.episodes || [];
       const maxEp = episodes.length || 1;
 
@@ -2140,7 +2342,6 @@ function renderFebCineBoxHtml() {
         <strong style="font-size:0.82rem;">Seasons (Scroll horizontally)</strong>
         <div class="season-cards">\${seasonCardsHtml}</div>
 
-        <!-- BULK RANGE CACHE CONTROLS WITH 4.5s DELAY -->
         <div class="bulk-box">
           <div class="row-top" style="margin-bottom:6px;">
             <strong style="font-size:0.8rem;">Bulk Catch Range (4.5s gap between episodes)</strong>
@@ -2173,7 +2374,6 @@ function renderFebCineBoxHtml() {
       document.getElementById("catalogView").style.display = "block";
     };
 
-    // Cache-only helper (NEVER jumps to Player automatically)
     async function catchOnly(payload, silentBanner = false) {
       const w = getWorld();
       const ttlMinutes = Number(document.getElementById("defaultTtlSelect").value) || 60;
@@ -2192,7 +2392,7 @@ function renderFebCineBoxHtml() {
       try {
         const res = await fetch("/api/engine/catch", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({ ...payload, cookieId: w.id, ttlMinutes, prefer1080pSeries })
         });
         const data = await res.json();
@@ -2202,7 +2402,7 @@ function renderFebCineBoxHtml() {
           return false;
         }
 
-        const st = await fetch("/api/state").then(r => r.json()).catch(() => null);
+        const st = await fetch("/api/state", { headers: authHeaders() }).then(r => r.json()).catch(() => null);
         if (st?.cookies?.length) {
           state = st;
           localStorage.setItem("fcb_local_state", JSON.stringify(state));
@@ -2222,7 +2422,6 @@ function renderFebCineBoxHtml() {
     }
     window.catchOnly = catchOnly;
 
-    // Sequential Bulk Range Catch with 4.5s cooldown between episodes
     async function runBulkRangeCatch(seasonNumber) {
       const fromEp = Number(document.getElementById("bulkFromEp").value) || 1;
       const toEp = Number(document.getElementById("bulkToEp").value) || fromEp;
@@ -2363,7 +2562,7 @@ function renderFebCineBoxHtml() {
             const addMinutes = Number(btn.dataset.add);
             const res = await fetch("/api/cache/extend", {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers: authHeaders({ "Content-Type": "application/json" }),
               body: JSON.stringify({ key: rec.key, addMinutes })
             }).then(r => r.json());
             if (res?.ok && res.record) {
@@ -2376,7 +2575,10 @@ function renderFebCineBoxHtml() {
         });
 
         card.querySelector("[data-del]").onclick = async () => {
-          await fetch(\`/api/cache/item?key=\${encodeURIComponent(rec.key)}\`, { method: "DELETE" }).catch(() => {});
+          await fetch(\`/api/cache/item?key=\${encodeURIComponent(rec.key)}\`, {
+            method: "DELETE",
+            headers: authHeaders()
+          }).catch(() => {});
           state.cached = state.cached.filter(x => x.key !== rec.key);
           localStorage.setItem("fcb_local_state", JSON.stringify(state));
           applyTheme();
@@ -2392,7 +2594,7 @@ function renderFebCineBoxHtml() {
       const w = getWorld();
       const res = await fetch("/api/favorites/toggle", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ item, cookieId: w.id })
       });
       const data = await res.json();
@@ -2470,7 +2672,7 @@ function renderFebCineBoxHtml() {
       const next = [...state.cookies, { id: "w-" + Date.now(), name, color, formatter: "pawplay", uiCookie, enabled: true }];
       await fetch("/api/cookies", {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ cookies: next })
       }).catch(() => {});
       state.cookies = next;
@@ -2500,7 +2702,7 @@ function renderFebCineBoxHtml() {
       const nextActive = state.activeCookieId === id ? next[0].id : state.activeCookieId;
       await fetch("/api/cookies", {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ cookies: next })
       }).catch(() => {});
       state.cookies = next;
@@ -2521,7 +2723,7 @@ function renderFebCineBoxHtml() {
 
       await fetch("/api/cookies/meta", {
         method: "PATCH",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ cookieId: editingWorldId, name: target.name, color: target.color })
       }).catch(() => {});
 
