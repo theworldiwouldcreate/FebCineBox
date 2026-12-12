@@ -1,426 +1,605 @@
 /**
  * FebCineBox — Standalone ShowBox/FebBox Host & Player Web App
- * Refined Neo-Brutalist (Bruddle-inspired) Light & Dark UI
- * Cloudflare Worker + KV Sync (FEBCINEBOX_KV)
+ * Merges your showbox.js engine + KV vault/favorites logic + Bruddle Light/Dark UI + Shaka Player
  */
 
 const TMDB_API_KEY = "307b7b8ef035c6aa336900aef4e203bd";
-const TMDB_BASE = "https://api.themoviedb.org/3";
-const TMDB_IMG = "https://image.tmdb.org/t/p/w500";
-const TMDB_BACKDROP = "https://image.tmdb.org/t/p/w780";
+const TMDB_BASE_URL = "https://api.themoviedb.org/3";
+const DEFAULT_API_BASE = "https://id-mapping-api-showbox-proxy.hf.space/api/media";
 
-const DEFAULT_STATE = {
-  activeWorldId: "world-default",
-  worlds: [
-    {
-      id: "world-default",
-      name: "Main World",
-      color: "#9B8AFB", // Muted Lavender
-      cookie: "",
-      quota: null,
-      favorites: [],
-      cached: []
-    }
-  ]
+const WORKING_HEADERS = {
+  "User-Agent":
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+  Accept: "application/json, text/plain, */*",
+  "Accept-Language": "en-US,en;q=0.9",
 };
 
-export default {
-  async fetch(request, env, ctx) {
-    const url = new URL(request.url);
-    const path = url.pathname;
-
-    if (request.method === "OPTIONS") {
-      return new Response(null, { headers: corsHeaders() });
-    }
-
-    try {
-      // 1. State Sync (Cloudflare KV with graceful fallback)
-      if (path === "/api/state") {
-        if (request.method === "GET") {
-          const state = await loadState(env);
-          return jsonResponse(state);
-        }
-        if (request.method === "POST") {
-          const body = await request.json();
-          const saved = await saveState(env, body);
-          return jsonResponse({ ok: true, state: saved });
-        }
-      }
-
-      // 2. FebBox Quota Checker for Selected Cookie World
-      if (path === "/api/quota" && request.method === "POST") {
-        const { cookie } = await request.json();
-        const quota = await checkFebBoxQuota(cookie);
-        return jsonResponse(quota);
-      }
-
-      // 3. TMDB Catalogs & Search Proxy
-      if (path === "/api/tmdb") {
-        const endpoint = url.searchParams.get("endpoint") || "/trending/all/day";
-        const query = url.searchParams.get("query") || "";
-        const page = url.searchParams.get("page") || "1";
-        const data = await fetchTmdb(endpoint, query, page);
-        return jsonResponse(data);
-      }
-
-      // 4. TMDB Season Details + External IDs (IMDb ID)
-      if (path === "/api/tmdb/details") {
-        const type = url.searchParams.get("type") || "movie";
-        const id = url.searchParams.get("id");
-        const season = url.searchParams.get("season");
-        const data = await fetchTmdbDetails(type, id, season);
-        return jsonResponse(data);
-      }
-
-      // 5. ShowBox / FebBox Stream Resolver (ORG, 4K, 1080p, 720p, 360p + FebBox Subs)
-      if (path === "/api/resolve" && request.method === "POST") {
-        const payload = await request.json();
-        const resolved = await resolveShowBoxEngine(payload, env);
-        return jsonResponse(resolved);
-      }
-
-      // 6. Unified Subtitles (OpenSubtitles v3 + FebBox tracks + SRT->VTT proxy)
-      if (path === "/api/subtitles") {
-        const imdbId = url.searchParams.get("imdbId") || "";
-        const season = url.searchParams.get("season") || "";
-        const episode = url.searchParams.get("episode") || "";
-        const subs = await fetchOpenSubtitlesV3(imdbId, season, episode);
-        return jsonResponse({ subtitles: subs });
-      }
-
-      if (path === "/api/sub-vtt") {
-        const subUrl = url.searchParams.get("url");
-        if (!subUrl) return new Response("Missing url", { status: 400 });
-        return await proxySubtitleAsVtt(subUrl);
-      }
-
-      // Serve Standalone Web App HTML
-      return new Response(renderAppHtml(), {
-        headers: {
-          "Content-Type": "text/html; charset=utf-8",
-          "Cache-Control": "no-store"
-        }
-      });
-    } catch (err) {
-      return jsonResponse({ error: err.message || "Internal error" }, 500);
-    }
-  }
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, X-Vault-Password",
 };
 
-function corsHeaders() {
-  return {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type"
-  };
-}
+const DEFAULT_COOKIES = [
+  {
+    id: "world",
+    name: "Main World",
+    color: "#9B8AFB",
+    formatter: "pawplay",
+    uiCookie: "",
+    enabled: true,
+  },
+];
 
-function jsonResponse(data, status = 200) {
+const DEFAULT_SETTINGS = {
+  prefer1080pSeries: false,
+  allowCompactOrgShort: true,
+};
+
+function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
-      ...corsHeaders()
-    }
+      ...CORS_HEADERS,
+      ...extraHeaders,
+    },
   });
 }
 
-// ============================================================================
-// KV STORAGE SYNC
-// ============================================================================
-async function loadState(env) {
-  if (!env || !env.FEBCINEBOX_KV) {
-    return { ...DEFAULT_STATE, kvConnected: false };
-  }
-  const raw = await env.FEBCINEBOX_KV.get("FEBCINEBOX_STATE_V1");
-  if (!raw) {
-    return { ...DEFAULT_STATE, kvConnected: true };
-  }
-  try {
-    const parsed = JSON.parse(raw);
-    return { ...DEFAULT_STATE, ...parsed, kvConnected: true };
-  } catch {
-    return { ...DEFAULT_STATE, kvConnected: true };
-  }
+function getKv(env) {
+  return env?.FEBCINEBOX_KV || env?.SFL_CACHE || null;
 }
 
-async function saveState(env, incoming) {
-  const clean = {
-    activeWorldId: incoming.activeWorldId || DEFAULT_STATE.activeWorldId,
-    worlds: Array.isArray(incoming.worlds) && incoming.worlds.length ? incoming.worlds : DEFAULT_STATE.worlds
-  };
-  if (env && env.FEBCINEBOX_KV) {
-    await env.FEBCINEBOX_KV.put("FEBCINEBOX_STATE_V1", JSON.stringify(clean));
-    return { ...clean, kvConnected: true };
-  }
-  return { ...clean, kvConnected: false };
+function isVaultAuthorized(request, env) {
+  const expected = String(env?.VAULT_PASSWORD || "").trim();
+  if (!expected) return true;
+  const provided = String(request.headers.get("X-Vault-Password") || "").trim();
+  return provided.length > 0 && provided === expected;
 }
 
 // ============================================================================
-// FEBBOX QUOTA CHECKER (user_cards endpoint)
+// UI TOKEN RESOLVER (Supports raw token, ui=..., or JWT encrypt_data)
 // ============================================================================
-async function checkFebBoxQuota(rawCookie) {
-  if (!rawCookie || !rawCookie.trim()) {
-    return { ok: false, error: "No UI cookie set for this world." };
-  }
-  const cookieHeader = rawCookie.includes("ui=") ? rawCookie.trim() : `ui=${rawCookie.trim()}`;
-  const start = Date.now();
-  try {
-    const res = await fetch("https://www.febbox.com/console/user_cards", {
-      headers: {
-        "Cookie": cookieHeader,
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "application/json, text/plain, */*",
-        "Referer": "https://www.febbox.com/"
-      }
-    });
-    const ms = Date.now() - start;
-    const text = await res.text();
-    let json;
+export function resolveUiToken(rawInput = "") {
+  const rawToken = String(rawInput || "").trim().replace(/^ui=/i, "");
+  if (!rawToken) return "";
+
+  if (rawToken.startsWith("eyJ")) {
     try {
-      json = JSON.parse(text);
-    } catch {
-      return { ok: false, error: "Invalid or expired FebBox UI cookie.", latencyMs: ms };
-    }
-
-    // Parse standard FebBox user_cards flow/traffic fields
-    const data = json.data || json;
-    const flow = data.flow || data.traffic || data;
-    const totalMb = Number(flow.traffic_limit_mb || flow.total_mb || 10240);
-    const usedMb = Number(flow.traffic_used_mb || flow.used_mb || 0);
-    const leftMb = Math.max(0, totalMb - usedMb);
-
-    return {
-      ok: true,
-      totalGb: +(totalMb / 1024).toFixed(2),
-      usedGb: +(usedMb / 1024).toFixed(2),
-      leftGb: +(leftMb / 1024).toFixed(2),
-      leftMb: Math.round(leftMb),
-      percentUsed: totalMb > 0 ? Math.min(100, Math.round((usedMb / totalMb) * 100)) : 0,
-      latencyMs: ms,
-      checkedAt: Date.now()
-    };
-  } catch (err) {
-    return { ok: false, error: err.message || "Quota check failed" };
-  }
-}
-
-// ============================================================================
-// TMDB CATALOGS & METADATA
-// ============================================================================
-async function fetchTmdb(endpoint, query, page) {
-  const safePath = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
-  const url = new URL(`${TMDB_BASE}${safePath}`);
-  url.searchParams.set("api_key", TMDB_API_KEY);
-  url.searchParams.set("language", "en-US");
-  url.searchParams.set("page", page);
-  if (query) url.searchParams.set("query", query);
-
-  const res = await fetch(url.toString());
-  if (!res.ok) throw new Error(`TMDB error ${res.status}`);
-  return await res.json();
-}
-
-async function fetchTmdbDetails(type, id, season) {
-  const mediaType = type === "tv" ? "tv" : "movie";
-  const detailUrl = `${TMDB_BASE}/${mediaType}/${id}?api_key=${TMDB_API_KEY}&append_to_response=external_ids`;
-  const detailRes = await fetch(detailUrl);
-  const details = await detailRes.json();
-
-  let episodes = [];
-  if (mediaType === "tv" && season) {
-    const sRes = await fetch(`${TMDB_BASE}/tv/${id}/season/${season}?api_key=${TMDB_API_KEY}`);
-    if (sRes.ok) {
-      const sData = await sRes.json();
-      episodes = sData.episodes || [];
-    }
-  }
-  return { details, episodes };
-}
-
-// ============================================================================
-// SHOWBOX / FEBBOX STREAMING ENGINE (ORG, 4K, 1080p, 720p, 360p)
-// ============================================================================
-async function resolveShowBoxEngine({ tmdbId, imdbId, title, year, type, season, episode, cookie }, env) {
-  if (!cookie || !cookie.trim()) {
-    throw new Error("Active Cookie World has no FebBox UI cookie configured.");
-  }
-
-  // Optional custom upstream ShowBox/FebBox worker endpoint if configured in env.SHOWBOX_UPSTREAM
-  if (env && env.SHOWBOX_UPSTREAM) {
-    const u = new URL(env.SHOWBOX_UPSTREAM);
-    u.searchParams.set("tmdbId", tmdbId || "");
-    u.searchParams.set("imdbId", imdbId || "");
-    u.searchParams.set("type", type || "movie");
-    if (season) u.searchParams.set("season", season);
-    if (episode) u.searchParams.set("episode", episode);
-    const upRes = await fetch(u.toString(), {
-      headers: { "x-febbox-cookie": cookie.trim() }
-    });
-    if (upRes.ok) {
-      const raw = await upRes.json();
-      return normalizeQualityTiers(raw.streams || raw, raw.subtitles || []);
-    }
-  }
-
-  // Direct ShowBox -> FebBox share & file quality lookup
-  const cookieHeader = cookie.includes("ui=") ? cookie.trim() : `ui=${cookie.trim()}`;
-  const searchQuery = encodeURIComponent(title || "");
-  const sbSearchUrl = `https://www.showbox.media/index/share_link?id=${tmdbId}&type=${type === "tv" ? 2 : 1}`;
-
-  let shareKey = "";
-  try {
-    const sbRes = await fetch(sbSearchUrl, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "application/json"
+      const parts = rawToken.split(".");
+      if (parts.length >= 2) {
+        const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+        const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+        const decodedStr = atob(padded);
+        const parsed = JSON.parse(decodedStr);
+        if (parsed?.uid) return String(parsed.uid);
+        if (parsed?.data?.uid) return String(parsed.data.uid);
       }
-    });
-    if (sbRes.ok) {
-      const sbJson = await sbRes.json();
-      const link = sbJson?.data?.link || "";
-      const match = link.match(/\/share\/([a-zA-Z0-9_-]+)/);
-      if (match) shareKey = match[1];
+    } catch {
+      // Fall back to raw token
     }
-  } catch (_) {}
+  }
+  return rawToken;
+}
 
-  if (!shareKey) {
-    return {
-      tiers: {},
-      availableOrder: [],
-      febboxSubtitles: [],
-      warning: `No direct FebBox share returned for "${title}" (${searchQuery}). Plug your showbox.js scraper URL into SHOWBOX_UPSTREAM or paste a direct FebBox share/stream in Cache.`
+// ============================================================================
+// STREAM QUALITY, SIZE & SELECTION HELPERS (FROM SHOWBOX.JS)
+// ============================================================================
+function getQualityFromName(qualityStr) {
+  if (!qualityStr) return "Unknown";
+  const quality = String(qualityStr).toUpperCase();
+  if (quality === "ORG" || quality === "ORIGINAL") return "Original";
+  if (quality === "4K" || quality === "2160P") return "4K";
+  if (quality === "1440P" || quality === "2K") return "1440p";
+  if (quality === "1080P" || quality === "FHD") return "1080p";
+  if (quality === "720P" || quality === "HD") return "720p";
+  if (quality === "480P" || quality === "SD") return "480p";
+  if (quality === "360P") return "360p";
+  if (quality === "240P") return "240p";
+
+  const match = String(qualityStr).match(/(\d{3,4})[pP]?/);
+  if (match) {
+    const res = parseInt(match[1], 10);
+    if (res >= 2160) return "4K";
+    if (res >= 1440) return "1440p";
+    if (res >= 1080) return "1080p";
+    if (res >= 720) return "720p";
+    if (res >= 480) return "480p";
+    if (res >= 360) return "360p";
+    return "240p";
+  }
+  return "Unknown";
+}
+
+function formatFileSize(sizeStr) {
+  if (!sizeStr) return "Unknown";
+  if (
+    typeof sizeStr === "string" &&
+    (sizeStr.includes("GB") || sizeStr.includes("MB") || sizeStr.includes("KB"))
+  ) {
+    return sizeStr;
+  }
+  if (typeof sizeStr === "number") {
+    const gb = sizeStr / (1024 * 1024 * 1024);
+    if (gb >= 1) return `${gb.toFixed(2)} GB`;
+    const mb = sizeStr / (1024 * 1024);
+    return `${mb.toFixed(2)} MB`;
+  }
+  return String(sizeStr);
+}
+
+export function parseSizeGB(stream) {
+  const hay = [
+    stream?.size,
+    stream?.title,
+    stream?.name,
+    stream?.behaviorHints?.bingeGroup,
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const gbMatch = hay.match(/(\d+(?:\.\d+)?)\s*GB/i);
+  if (gbMatch) return parseFloat(gbMatch[1]);
+
+  const mbMatch = hay.match(/(\d+(?:\.\d+)?)\s*MB/i);
+  if (mbMatch) return parseFloat(mbMatch[1]) / 1024;
+
+  const kbMatch = hay.match(/(\d+(?:\.\d+)?)\s*KB/i);
+  if (kbMatch) return parseFloat(kbMatch[1]) / (1024 * 1024);
+
+  return null;
+}
+
+function matchResolutionTag(text) {
+  const upper = String(text || "").toUpperCase();
+  if (!upper) return null;
+  if (/(?<![A-Z0-9])(ORG|ORIGINAL)(?![A-Z0-9])/.test(upper)) return "ORG";
+  if (/(?<![A-Z0-9])(4K|2160P?|UHD)(?![A-Z0-9])/.test(upper)) return "4K";
+  if (/(?<![A-Z0-9])(1440P?|2K|QHD)(?![A-Z0-9])/.test(upper)) return "1440P";
+  if (/(?<![0-9])1080P?(?![0-9])|(?<![A-Z0-9])FHD(?![A-Z0-9])/.test(upper)) return "1080P";
+  if (/(?<![0-9])720P?(?![0-9])|(?<![A-Z0-9])HD(?![A-Z0-9])/.test(upper)) return "720P";
+  if (/(?<![0-9])480P?(?![0-9])|(?<![A-Z0-9])SD(?![A-Z0-9])/.test(upper)) return "480P";
+  if (/(?<![0-9])360P?(?![0-9])/.test(upper)) return "360P";
+  return null;
+}
+
+export function getQualityLabel(stream) {
+  const primary = matchResolutionTag(`${stream?.quality || ""} ${stream?.name || ""}`);
+  if (primary) return primary;
+  const secondary = matchResolutionTag(`${stream?.title || ""} ${stream?.url || ""}`);
+  return secondary || "OTHER";
+}
+
+function isHlsStream(stream) {
+  const hay = [stream?.url, stream?.title, stream?.name].filter(Boolean).join(" ").toUpperCase();
+  return hay.includes(".M3U8") || hay.includes("HLS");
+}
+
+function isCamOrJunk(stream) {
+  const hay = [stream?.title, stream?.name].filter(Boolean).join(" ").toUpperCase();
+  return /\b(CAM|HDCAM|TS|TELESYNC|TC|SCR|SCREENER|SAMPLE)\b/.test(hay);
+}
+
+function parseQualityBlocksFromHtml(html = "") {
+  const results = [];
+  const parts = String(html).split(/<div[^>]*class=["'][^"']*file_quality[^"']*["']/i);
+  for (let i = 1; i < parts.length; i++) {
+    const chunk = parts[i];
+    const tagEnd = chunk.indexOf(">");
+    if (tagEnd === -1) continue;
+    const attrs = chunk.slice(0, tagEnd);
+    const body = chunk.slice(tagEnd + 1);
+
+    const urlMatch = attrs.match(/data-url=["']([^"']+)["']/i);
+    const qualityMatch = attrs.match(/data-quality=["']([^"']+)["']/i);
+    const sizeMatch = body.match(/class=["'][^"']*size[^"']*["'][^>]*>([^<]+)</i);
+
+    const streamUrl = urlMatch ? urlMatch[1].trim() : "";
+    const qualityLabel = qualityMatch ? qualityMatch[1].trim() : "";
+    const sizeText = sizeMatch ? sizeMatch[1].trim() : "";
+
+    if (streamUrl && streamUrl.startsWith("http")) {
+      results.push({ streamUrl, qualityLabel, sizeText });
+    }
+  }
+  return results;
+}
+
+async function extractFebBoxShare(showboxId, mediaType, seasonNum, episodeNum, uiToken) {
+  const streams = [];
+  try {
+    const boxType = mediaType === "tv" ? 2 : 1;
+    const sharePageUrl = `https://www.febbox.com/mbp/to_share_page?box_type=${boxType}&mid=${showboxId}&json=1`;
+    const shareRes = await fetch(sharePageUrl, { headers: WORKING_HEADERS }).then((r) => r.json());
+    if (!shareRes || shareRes.code !== 1 || !shareRes.data) return [];
+
+    const shareLink = shareRes.data.share_link || shareRes.data.shareLink;
+    if (!shareLink) return [];
+
+    const shareKey = shareLink.split("/").pop();
+    const listUrl = `https://www.febbox.com/file/file_share_list?share_key=${shareKey}`;
+    const listRes = await fetch(listUrl, {
+      headers: { ...WORKING_HEADERS, "Accept-Language": "en" },
+    }).then((r) => r.json());
+
+    if (!listRes || listRes.code !== 1 || !listRes.data?.file_list) return [];
+
+    let fids = [];
+    if (mediaType === "movie") {
+      fids = listRes.data.file_list;
+    } else {
+      const seasonName = `season ${seasonNum}`;
+      const seasonFolder = listRes.data.file_list.find(
+        (f) => f.file_name && f.file_name.toLowerCase().trim() === seasonName
+      );
+      if (!seasonFolder) return [];
+
+      const seasonListUrl = `https://www.febbox.com/file/file_share_list?share_key=${shareKey}&parent_id=${seasonFolder.fid}&page=1`;
+      const seasonRes = await fetch(seasonListUrl, {
+        headers: { ...WORKING_HEADERS, "Accept-Language": "en" },
+      }).then((r) => r.json());
+
+      if (!seasonRes || seasonRes.code !== 1 || !seasonRes.data?.file_list) return [];
+
+      const seasonSlug = String(seasonNum).padStart(2, "0");
+      const episodeSlug = String(episodeNum).padStart(2, "0");
+      fids = seasonRes.data.file_list.filter(
+        (f) =>
+          f.file_name &&
+          (f.file_name.toLowerCase().includes(`s${seasonSlug}e${episodeSlug}`) ||
+            f.file_name.toLowerCase().includes(`s${seasonNum}e${episodeNum}`))
+      );
+    }
+
+    const videoHeaders = {
+      Referer: "https://www.febbox.com/",
+      "User-Agent": WORKING_HEADERS["User-Agent"],
     };
-  }
+    const formattedCookie = uiToken.startsWith("ui=") ? uiToken : `ui=${uiToken}`;
 
-  // Fetch file list from FebBox share using the active World's UI cookie
-  const listUrl = `https://www.febbox.com/file/file_share_list?share_key=${shareKey}&pwd=&parent_id=0`;
-  const listRes = await fetch(listUrl, {
-    headers: {
-      "Cookie": cookieHeader,
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-      "Referer": `https://www.febbox.com/share/${shareKey}`
-    }
-  });
-  const listJson = await listRes.json();
-  const files = listJson?.data?.file_list || [];
+    for (const file of fids) {
+      const qualityUrl = `https://www.febbox.com/console/video_quality_list?fid=${file.fid}&share_key=${shareKey}`;
+      const qualityRes = await fetch(qualityUrl, {
+        headers: { ...WORKING_HEADERS, Cookie: formattedCookie },
+      })
+        .then((r) => r.json())
+        .catch(() => null);
 
-  // Filter target episode if TV show
-  let targetFiles = files;
-  if (type === "tv" && season && episode) {
-    const sPad = String(season).padStart(2, "0");
-    const ePad = String(episode).padStart(2, "0");
-    const epRegex = new RegExp(`S0?${season}E0?${episode}\\b|S${sPad}E${ePad}|\\b${season}x${ePad}\\b`, "i");
-    const matched = files.filter(f => epRegex.test(f.file_name || ""));
-    if (matched.length) targetFiles = matched;
-  }
+      if (!qualityRes || !qualityRes.html) continue;
 
-  // Request playable quality links (ORG, 4K, 1080p, 720p, 360p) via FebBox player endpoint
-  const rawStreams = [];
-  const febboxSubtitles = [];
-
-  for (const file of targetFiles.slice(0, 4)) {
-    const playerRes = await fetch("https://www.febbox.com/file/player", {
-      method: "POST",
-      headers: {
-        "Cookie": cookieHeader,
-        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-        "Referer": `https://www.febbox.com/share/${shareKey}`
-      },
-      body: `fid=${encodeURIComponent(file.fid)}&share_key=${encodeURIComponent(shareKey)}`
-    });
-
-    if (!playerRes.ok) continue;
-    const pData = await playerRes.json();
-    const sources = pData?.data?.sources || pData?.sources || [];
-    const tracks = pData?.data?.tracks || pData?.tracks || [];
-
-    for (const src of sources) {
-      rawStreams.push({
-        url: src.file || src.url,
-        label: src.label || src.quality || "",
-        size: file.file_size || src.size || "",
-        fileName: file.file_name || "",
-        isOrg: /org|original/i.test(src.label || "") || src.type === "org"
-      });
-    }
-
-    for (const tr of tracks) {
-      if (tr.file || tr.url) {
-        febboxSubtitles.push({
-          id: `fb-${febboxSubtitles.length}`,
-          label: `${tr.label || tr.lang || "Subtitle"} [FebBox]`,
-          lang: tr.lang || "en",
-          source: "FebBox",
-          url: tr.file || tr.url
+      const parsedBlocks = parseQualityBlocksFromHtml(qualityRes.html);
+      for (const block of parsedBlocks) {
+        const normalizedQuality = getQualityFromName(block.qualityLabel);
+        streams.push({
+          name: `ShowBox FebBox [${normalizedQuality}]`,
+          title: file.file_name,
+          url: block.streamUrl,
+          quality: normalizedQuality,
+          size: block.sizeText || formatFileSize(file.file_size) || "Unknown",
+          headers: videoHeaders,
+          provider: "showbox",
         });
       }
     }
+  } catch {
+    // Ignore extraction error
   }
-
-  return normalizeQualityTiers(rawStreams, febboxSubtitles);
+  return streams;
 }
 
-function normalizeQualityTiers(rawStreams, febboxSubtitles = []) {
-  const order = ["ORG", "4K", "1080p", "720p", "360p"];
-  const tiers = {};
+function processShowBoxResponse(data, mediaInfo, mediaType, seasonNum, episodeNum) {
+  const streams = [];
+  try {
+    if (!data || !data.success || !Array.isArray(data.versions)) return streams;
 
-  for (const item of rawStreams) {
-    if (!item || !item.url) continue;
-    const text = `${item.label} ${item.fileName}`.toUpperCase();
-    let tier = "1080p";
-    if (item.isOrg || text.includes("ORG")) tier = "ORG";
-    else if (text.includes("2160") || text.includes("4K")) tier = "4K";
-    else if (text.includes("1080")) tier = "1080p";
-    else if (text.includes("720")) tier = "720p";
-    else if (text.includes("360") || text.includes("480")) tier = "360p";
+    let streamTitle = mediaInfo.title || "Unknown Title";
+    if (mediaInfo.year) streamTitle += ` (${mediaInfo.year})`;
+    if (mediaType === "tv" && seasonNum && episodeNum) {
+      streamTitle = `${mediaInfo.title || "Unknown"} S${String(seasonNum).padStart(2, "0")}E${String(episodeNum).padStart(2, "0")}`;
+      if (mediaInfo.year) streamTitle += ` (${mediaInfo.year})`;
+    }
 
-    const ext = item.url.includes(".m3u8")
-      ? "HLS"
-      : item.url.toLowerCase().includes(".mkv") || (item.fileName || "").toLowerCase().endsWith(".mkv")
-      ? "MKV"
-      : "MP4";
+    data.versions.forEach((version, versionIndex) => {
+      const versionSize = version.size || "Unknown";
+      if (Array.isArray(version.links)) {
+        version.links.forEach((link) => {
+          if (!link.url) return;
+          const normalizedQuality = getQualityFromName(link.quality || "Unknown");
+          const linkSize = link.size || versionSize;
+          let streamName = "ShowBox";
+          if (data.versions.length > 1) streamName += ` V${versionIndex + 1}`;
+          streamName += ` ${normalizedQuality}`;
+          streams.push({
+            name: streamName,
+            title: streamTitle,
+            url: link.url,
+            quality: normalizedQuality,
+            size: formatFileSize(linkSize),
+            provider: "showbox",
+            speed: link.speed || null,
+          });
+        });
+      }
+    });
+  } catch {
+    // Ignore
+  }
+  return streams;
+}
 
-    if (!tiers[tier]) {
-      tiers[tier] = {
-        tier,
-        url: item.url,
-        size: item.size || "",
-        container: ext,
-        fileName: item.fileName || `${tier} Stream`
-      };
+export async function getShowboxStreams(
+  tmdbId,
+  mediaType = "movie",
+  seasonNum = null,
+  episodeNum = null,
+  rawUiCookie = "",
+  ossGroup = null,
+  knownMediaInfo = null
+) {
+  const uiToken = resolveUiToken(rawUiCookie);
+  if (!uiToken || !tmdbId) return { streams: [], mediaInfo: knownMediaInfo };
+
+  try {
+    const detailEndpoint = mediaType === "tv" ? "tv" : "movie";
+    let mediaInfo = knownMediaInfo;
+    if (!mediaInfo) {
+      const dRes = await fetch(`${TMDB_BASE_URL}/${detailEndpoint}/${tmdbId}?api_key=${TMDB_API_KEY}`);
+      if (dRes.ok) {
+        const dJson = await dRes.json();
+        const title = mediaType === "tv" ? dJson.name : dJson.title;
+        const dateStr = mediaType === "tv" ? dJson.first_air_date : dJson.release_date;
+        mediaInfo = {
+          title: title || `TMDB ID ${tmdbId}`,
+          year: dateStr ? parseInt(dateStr.split("-")[0], 10) : null,
+        };
+      } else {
+        mediaInfo = { title: `TMDB ID ${tmdbId}`, year: null };
+      }
+    }
+
+    const proxyUrl =
+      mediaType === "tv" && seasonNum && episodeNum
+        ? ossGroup
+          ? `${DEFAULT_API_BASE}/tv/${tmdbId}/oss=${ossGroup}/${seasonNum}/${episodeNum}?cookie=${encodeURIComponent(uiToken)}`
+          : `${DEFAULT_API_BASE}/tv/${tmdbId}/${seasonNum}/${episodeNum}?cookie=${encodeURIComponent(uiToken)}`
+        : `${DEFAULT_API_BASE}/movie/${tmdbId}?cookie=${encodeURIComponent(uiToken)}`;
+
+    let showboxId = null;
+    let streams = [];
+
+    try {
+      const response = await fetch(proxyUrl, { headers: WORKING_HEADERS });
+      if (response.ok) {
+        const data = await response.json();
+        streams = processShowBoxResponse(data, mediaInfo, mediaType, seasonNum, episodeNum);
+        showboxId = data.id || data.mid || data.data?.id || data.data?.mid || null;
+      }
+    } catch {
+      // Ignore proxy lookup error
+    }
+
+    if (showboxId) {
+      const directStreams = await extractFebBoxShare(showboxId, mediaType, seasonNum, episodeNum, uiToken);
+      if (directStreams.length > 0) {
+        streams = streams.concat(directStreams);
+      }
+    }
+
+    if (streams.length === 0) return { streams: [], mediaInfo };
+
+    const qualityOrder = {
+      Original: 6,
+      "4K": 5,
+      "1440p": 4,
+      "1080p": 3,
+      "720p": 2,
+      "480p": 1,
+      "360p": 0,
+      "240p": -1,
+      Unknown: -2,
+    };
+    streams.sort((a, b) => (qualityOrder[b.quality] || -2) - (qualityOrder[a.quality] || -2));
+
+    return { streams, mediaInfo };
+  } catch {
+    return { streams: [], mediaInfo: knownMediaInfo };
+  }
+}
+
+function formatStream(raw, fallbackTitle, cookieName, formatter = "pawplay") {
+  const q = raw.quality || getQualityLabel(raw);
+  const sz = raw.size || "Unknown";
+  return {
+    name: `${formatter.toUpperCase()} · ${q}`,
+    title: `${raw.title || fallbackTitle}\n📦 ${sz} · 🌍 ${cookieName}`,
+  };
+}
+
+// ============================================================================
+// KV STATE & QUOTA HELPERS
+// ============================================================================
+async function getAppState(kv) {
+  const saved = kv ? await kv.get("app:state", { type: "json" }) : null;
+  const cookies =
+    Array.isArray(saved?.cookies) && saved.cookies.length > 0 ? saved.cookies : DEFAULT_COOKIES;
+  const activeCookieId =
+    cookies.find((c) => c.id === saved?.activeCookieId)?.id || cookies[0].id;
+
+  const vaultFavorites =
+    saved?.vaultFavorites && typeof saved.vaultFavorites === "object"
+      ? { ...saved.vaultFavorites }
+      : {};
+
+  const universalFavorites = Array.isArray(saved?.universalFavorites)
+    ? saved.universalFavorites
+    : Array.isArray(saved?.favorites)
+    ? saved.favorites
+    : [];
+
+  return {
+    cookies,
+    activeCookieId,
+    vaultFavorites,
+    universalFavorites,
+    settings: { ...DEFAULT_SETTINGS, ...(saved?.settings || {}) },
+  };
+}
+
+async function saveAppState(kv, state) {
+  if (kv) await kv.put("app:state", JSON.stringify(state));
+}
+
+function cacheKeyFor(cookieId, type, id) {
+  return `cache:${encodeURIComponent(cookieId)}:${type}:${encodeURIComponent(id)}`;
+}
+
+async function listCachedForCookie(kv, cookieId) {
+  if (!kv) return [];
+  const prefix = `cache:${encodeURIComponent(cookieId)}:`;
+  const listed = await kv.list({ prefix });
+  const now = Date.now();
+  const items = [];
+
+  for (const key of listed.keys) {
+    const entry = await kv.get(key.name, { type: "json" });
+    if (!entry) continue;
+    if (entry.expiresAt <= now || !Array.isArray(entry.links) || entry.links.length === 0) {
+      await kv.delete(key.name);
+      continue;
+    }
+    items.push(entry);
+  }
+
+  items.sort((a, b) => b.updatedAt - a.updatedAt);
+  return items;
+}
+
+async function inspectCookieQuota(rawCookie) {
+  const rawClean = String(rawCookie || "").trim().replace(/^ui=/i, "");
+  const decryptedUid = resolveUiToken(rawClean);
+  const candidates = [...new Set([rawClean, decryptedUid].filter(Boolean))];
+
+  if (candidates.length === 0) {
+    return {
+      configured: false,
+      healthy: false,
+      status: "EMPTY",
+      isVip: false,
+      limitMB: 0,
+      usageMB: 0,
+      remainingMB: 0,
+      limitGB: 0,
+      usageGB: 0,
+      remainingGB: 0,
+      latencyMs: 0,
+    };
+  }
+
+  const started = Date.now();
+  const baseHeaders = {
+    ...WORKING_HEADERS,
+    "X-Requested-With": "XMLHttpRequest",
+    Accept: "application/json, text/javascript, */*; q=0.01",
+    Referer: "https://www.febbox.com/",
+    Origin: "https://www.febbox.com",
+  };
+
+  for (const token of candidates) {
+    try {
+      const resp = await fetch("https://www.febbox.com/console/user_cards", {
+        headers: { ...baseHeaders, Cookie: `ui=${token}` },
+      });
+      if (!resp.ok) continue;
+      const payload = await resp.json().catch(() => null);
+      const flow = payload?.data?.flow;
+
+      if (flow && typeof flow === "object") {
+        const limitMB = Number(flow.traffic_limit_mb) || 0;
+        const usageMB = Number(flow.traffic_usage_mb) || 0;
+        const remainingMB = Math.max(0, limitMB - usageMB);
+        const isVip = Boolean(flow.is_vip);
+
+        return {
+          configured: true,
+          healthy: remainingMB > 0 || isVip,
+          status: "ACTIVE",
+          isVip,
+          limitMB,
+          usageMB,
+          remainingMB,
+          limitGB: Number((limitMB / 1024).toFixed(2)),
+          usageGB: Number((usageMB / 1024).toFixed(2)),
+          remainingGB: Number((remainingMB / 1024).toFixed(2)),
+          latencyMs: Date.now() - started,
+        };
+      }
+    } catch {
+      // Try next candidate
     }
   }
 
-  const availableOrder = order.filter(t => Boolean(tiers[t]));
-  return { tiers, availableOrder, febboxSubtitles };
+  return {
+    configured: true,
+    healthy: false,
+    status: "QUOTA_UNAVAILABLE",
+    isVip: false,
+    limitMB: 0,
+    usageMB: 0,
+    remainingMB: 0,
+    limitGB: 0,
+    usageGB: 0,
+    remainingGB: 0,
+    latencyMs: Date.now() - started,
+  };
 }
 
 // ============================================================================
-// OPENSUBTITLES V3 FREE LOOKUP + SRT TO VTT CONVERTER
+// TMDB & OPENSUBTITLES V3 HELPERS
 // ============================================================================
-async function fetchOpenSubtitlesV3(imdbId, season, episode) {
-  if (!imdbId) return [];
-  const cleanImdb = imdbId.startsWith("tt") ? imdbId : `tt${imdbId}`;
-  const targetPath =
-    season && episode
-      ? `https://opensubtitles-v3.strem.io/subtitles/series/${cleanImdb}:${season}:${episode}.json`
-      : `https://opensubtitles-v3.strem.io/subtitles/movie/${cleanImdb}.json`;
+function mapTmdbItem(item, endpoint) {
+  const isTv = endpoint === "tv" || item.media_type === "tv";
+  const title = isTv ? item.name || item.original_name : item.title || item.original_title;
+  const dateStr = isTv ? item.first_air_date : item.release_date;
+  return {
+    tmdbId: String(item.id),
+    mediaType: isTv ? "series" : "movie",
+    title: title || "Untitled",
+    year: dateStr ? String(dateStr).slice(0, 4) : "",
+    poster: item.poster_path ? `https://image.tmdb.org/t/p/w342${item.poster_path}` : "",
+    backdrop: item.backdrop_path ? `https://image.tmdb.org/t/p/w780${item.backdrop_path}` : "",
+    rating: item.vote_average ? Number(item.vote_average).toFixed(1) : "",
+  };
+}
 
+async function fetchTmdbCatalog(endpoint = "/trending/all/day", query = "", page = "1") {
+  const cleanPath = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
+  const url = new URL(`${TMDB_BASE_URL}${cleanPath}`);
+  url.searchParams.set("api_key", TMDB_API_KEY);
+  url.searchParams.set("page", page);
+  if (query) url.searchParams.set("query", query);
+  const res = await fetch(url.toString());
+  if (!res.ok) return [];
+  const data = await res.json();
+  return (Array.isArray(data?.results) ? data.results : [])
+    .filter((r) => r.media_type !== "person")
+    .map((item) => mapTmdbItem(item, item.media_type || (cleanPath.includes("/tv") ? "tv" : "movie")));
+}
+
+async function fetchOpenSubtitlesV3(imdbId, season, episode) {
+  if (!imdbId || !imdbId.startsWith("tt")) return [];
+  const target =
+    season && episode
+      ? `https://opensubtitles-v3.strem.io/subtitles/series/${imdbId}:${season}:${episode}.json`
+      : `https://opensubtitles-v3.strem.io/subtitles/movie/${imdbId}.json`;
   try {
-    const res = await fetch(targetPath, {
-      headers: { "User-Agent": "FebCineBox/1.0" }
-    });
+    const res = await fetch(target, { headers: { "User-Agent": "FebCineBox/1.0" } });
     if (!res.ok) return [];
     const data = await res.json();
-    const list = Array.isArray(data.subtitles) ? data.subtitles : [];
-    return list.slice(0, 25).map((s, idx) => ({
-      id: `osv3-${idx}-${s.id || idx}`,
-      label: `${(s.lang || "eng").toUpperCase()} — ${s.title || "OpenSubtitles v3"} [OS v3]`,
-      lang: s.lang || "en",
-      source: "OS v3",
-      url: s.url
+    return (Array.isArray(data?.subtitles) ? data.subtitles : []).slice(0, 25).map((s, idx) => ({
+      id: `osv3-${idx}`,
+      label: `${(s.lang || "eng").toUpperCase()} · ${s.title || "Subtitle"} [OS v3]`,
+      url: s.url,
     }));
   } catch {
     return [];
@@ -431,1475 +610,877 @@ async function proxySubtitleAsVtt(subUrl) {
   const res = await fetch(subUrl);
   if (!res.ok) return new Response("Subtitle fetch failed", { status: 502 });
   let text = await res.text();
-
-  // Convert SRT timestamps (00:01:23,456) to WebVTT (00:01:23.456)
   if (!text.trim().startsWith("WEBVTT")) {
     text =
       "WEBVTT\n\n" +
-      text
-        .replace(/\r+/g, "")
-        .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2");
+      text.replace(/\r+/g, "").replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2");
   }
-
   return new Response(text, {
-    headers: {
-      "Content-Type": "text/vtt; charset=utf-8",
-      ...corsHeaders()
-    }
+    headers: { "Content-Type": "text/vtt; charset=utf-8", ...CORS_HEADERS },
   });
 }
 
 // ============================================================================
-// FRONTEND HTML/CSS/JS (BRUDDLE NEO-BRUTALIST LIGHT & DARK + SHAKA PLAYER)
+// WORKER ROUTER
 // ============================================================================
-function renderAppHtml() {
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    const kv = getKv(env);
+
+    if (path === "/api/unlock" && request.method === "POST") {
+      const body = await request.json().catch(() => ({}));
+      const expected = String(env?.VAULT_PASSWORD || "").trim();
+      const attempt = String(body.password || "").trim();
+      if (!expected || attempt === expected) {
+        return jsonResponse({ ok: true, locked: false });
+      }
+      return jsonResponse({ ok: false, error: "Incorrect vault password." }, 401);
+    }
+
+    if (path.startsWith("/api/") && !isVaultAuthorized(request, env)) {
+      return jsonResponse({ error: "Vault locked", locked: true }, 401);
+    }
+
+    if (path === "/api/state" && request.method === "GET") {
+      const state = await getAppState(kv);
+      const cached = await listCachedForCookie(kv, state.activeCookieId);
+      return jsonResponse({ ...state, cached, kvConnected: Boolean(kv) });
+    }
+
+    if (path === "/api/cookies" && request.method === "PUT") {
+      const body = await request.json();
+      const state = await getAppState(kv);
+      if (Array.isArray(body.cookies) && body.cookies.length > 0) {
+        state.cookies = body.cookies;
+        const validIds = new Set(state.cookies.map((c) => c.id));
+        for (const keyId of Object.keys(state.vaultFavorites)) {
+          if (!validIds.has(keyId)) delete state.vaultFavorites[keyId];
+        }
+        if (!validIds.has(state.activeCookieId)) state.activeCookieId = state.cookies[0].id;
+        await saveAppState(kv, state);
+      }
+      const cached = await listCachedForCookie(kv, state.activeCookieId);
+      return jsonResponse({ ok: true, ...state, cached });
+    }
+
+    if (path === "/api/cookies/meta" && request.method === "PATCH") {
+      const { cookieId, name, color } = await request.json();
+      const state = await getAppState(kv);
+      const target = state.cookies.find((c) => c.id === cookieId);
+      if (!target) return jsonResponse({ error: "Cookie World not found." }, 404);
+      if (String(name || "").trim()) target.name = String(name).trim();
+      if (color && /^#[0-9a-fA-F]{6}$/.test(String(color).trim())) target.color = String(color).trim();
+      await saveAppState(kv, state);
+      return jsonResponse({ ok: true, cookies: state.cookies, activeCookieId: state.activeCookieId });
+    }
+
+    if (path === "/api/cookies/active" && request.method === "POST") {
+      const { activeCookieId } = await request.json();
+      const state = await getAppState(kv);
+      if (activeCookieId && state.cookies.some((c) => c.id === activeCookieId)) {
+        state.activeCookieId = activeCookieId;
+        await saveAppState(kv, state);
+      }
+      const cached = await listCachedForCookie(kv, state.activeCookieId);
+      return jsonResponse({ ok: true, activeCookieId: state.activeCookieId, cached });
+    }
+
+    if (path === "/api/cookies/quota" && request.method === "POST") {
+      const body = await request.json().catch(() => ({}));
+      const state = await getAppState(kv);
+      const targets = body.cookieId
+        ? state.cookies.filter((c) => c.id === body.cookieId)
+        : state.cookies;
+      const quotas = {};
+      await Promise.all(
+        targets.map(async (c) => {
+          quotas[c.id] = await inspectCookieQuota(c.uiCookie);
+        })
+      );
+      return jsonResponse({ ok: true, quotas });
+    }
+
+    if (path === "/api/favorites/toggle" && request.method === "POST") {
+      const body = await request.json();
+      const item = body?.item;
+      const scope = body?.scope === "universal" ? "universal" : "vault";
+      const state = await getAppState(kv);
+      const cookieId = body?.cookieId || state.activeCookieId;
+      if (!item?.tmdbId) return jsonResponse({ error: "Invalid favorite item" }, 400);
+
+      const mediaType = item.mediaType === "series" ? "series" : "movie";
+      const tmdbId = String(item.tmdbId);
+      const cleanRecord = {
+        tmdbId,
+        mediaType,
+        title: String(item.title || "Untitled"),
+        year: String(item.year || ""),
+        poster: String(item.poster || ""),
+        rating: String(item.rating || ""),
+        addedAt: Date.now(),
+      };
+
+      let added = false;
+      if (scope === "universal") {
+        const idx = state.universalFavorites.findIndex(
+          (f) => String(f.tmdbId) === tmdbId && f.mediaType === mediaType
+        );
+        if (idx >= 0) state.universalFavorites.splice(idx, 1);
+        else {
+          state.universalFavorites.unshift(cleanRecord);
+          added = true;
+        }
+      } else {
+        if (!Array.isArray(state.vaultFavorites[cookieId])) state.vaultFavorites[cookieId] = [];
+        const list = state.vaultFavorites[cookieId];
+        const idx = list.findIndex((f) => String(f.tmdbId) === tmdbId && f.mediaType === mediaType);
+        if (idx >= 0) list.splice(idx, 1);
+        else {
+          list.unshift(cleanRecord);
+          added = true;
+        }
+      }
+
+      await saveAppState(kv, state);
+      return jsonResponse({
+        ok: true,
+        added,
+        scope,
+        cookieId,
+        vaultFavorites: state.vaultFavorites,
+        universalFavorites: state.universalFavorites,
+      });
+    }
+
+    if (path === "/api/tmdb/catalog" && request.method === "GET") {
+      const endpoint = url.searchParams.get("endpoint") || "/trending/all/day";
+      const q = (url.searchParams.get("q") || "").trim();
+      const page = url.searchParams.get("page") || "1";
+      const results = await fetchTmdbCatalog(endpoint, q, page);
+      return jsonResponse({ results });
+    }
+
+    const tvSeasonsMatch = path.match(/^\/api\/tmdb\/tv\/(\d+)$/);
+    if (tvSeasonsMatch && request.method === "GET") {
+      const res = await fetch(`${TMDB_BASE_URL}/tv/${tvSeasonsMatch[1]}?api_key=${TMDB_API_KEY}`);
+      const data = res.ok ? await res.json() : {};
+      const seasons = (Array.isArray(data?.seasons) ? data.seasons : [])
+        .filter((s) => Number(s.season_number) > 0)
+        .map((s) => ({
+          seasonNumber: Number(s.season_number),
+          name: s.name || `Season ${s.season_number}`,
+          episodeCount: Number(s.episode_count) || 0,
+        }));
+      return jsonResponse({ tmdbId: tvSeasonsMatch[1], title: data.name || "Series", seasons });
+    }
+
+    const tvEpisodesMatch = path.match(/^\/api\/tmdb\/tv\/(\d+)\/season\/(\d+)$/);
+    if (tvEpisodesMatch && request.method === "GET") {
+      const res = await fetch(
+        `${TMDB_BASE_URL}/tv/${tvEpisodesMatch[1]}/season/${tvEpisodesMatch[2]}?api_key=${TMDB_API_KEY}`
+      );
+      const data = res.ok ? await res.json() : {};
+      const episodes = (Array.isArray(data?.episodes) ? data.episodes : []).map((ep) => ({
+        seasonNumber: Number(ep.season_number ?? tvEpisodesMatch[2]),
+        episodeNumber: Number(ep.episode_number),
+        name: ep.name || `Episode ${ep.episode_number}`,
+      }));
+      return jsonResponse({ episodes });
+    }
+
+    if (path === "/api/tmdb/external" && request.method === "GET") {
+      const type = url.searchParams.get("type");
+      const tmdbId = url.searchParams.get("tmdbId");
+      if (!tmdbId) return jsonResponse({ imdbId: null });
+      const tmdbType = type === "series" ? "tv" : "movie";
+      const res = await fetch(`${TMDB_BASE_URL}/${tmdbType}/${tmdbId}/external_ids?api_key=${TMDB_API_KEY}`);
+      const data = res.ok ? await res.json() : {};
+      return jsonResponse({ imdbId: data.imdb_id || "" });
+    }
+
+    if (path === "/api/engine/resolve" && request.method === "POST") {
+      const { tmdbId, mediaType, season, episode, cookieId, ttlMinutes = 120 } = await request.json();
+      const state = await getAppState(kv);
+      const world = state.cookies.find((c) => c.id === cookieId) || state.cookies.find((c) => c.id === state.activeCookieId) || state.cookies[0];
+      if (!world?.uiCookie) return jsonResponse({ error: "No FebBox UI cookie set in this Cookie World." }, 400);
+
+      const { streams, mediaInfo } = await getShowboxStreams(
+        tmdbId,
+        mediaType === "series" ? "tv" : "movie",
+        season ? Number(season) : null,
+        episode ? Number(episode) : null,
+        world.uiCookie
+      );
+
+      const now = Date.now();
+      const expiresAt = now + (Number(ttlMinutes) || 120) * 60000;
+      const label =
+        mediaType === "series" && season && episode
+          ? `${mediaInfo?.title || "Series"} S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}`
+          : mediaInfo?.title || `TMDB ${tmdbId}`;
+
+      const record = {
+        key: cacheKeyFor(world.id, mediaType, `${tmdbId}:${season || 0}:${episode || 0}`),
+        cookieId: world.id,
+        cookieName: world.name,
+        type: mediaType,
+        tmdbId: String(tmdbId),
+        season: season ? Number(season) : null,
+        episode: episode ? Number(episode) : null,
+        label,
+        cachedAt: now,
+        updatedAt: now,
+        expiresAt,
+        links: streams.map((s) => {
+          const fmt = formatStream(s, label, world.name, world.formatter || "pawplay");
+          return {
+            quality: s.quality || "Unknown",
+            size: s.size || "Unknown",
+            url: s.url,
+            headers: s.headers || null,
+            stream: { name: fmt.name, title: fmt.title, url: s.url, ...(s.headers ? { headers: s.headers } : {}) },
+          };
+        }),
+      };
+
+      if (kv && record.links.length > 0) {
+        await kv.put(record.key, JSON.stringify(record));
+      }
+
+      return jsonResponse({ ok: true, record });
+    }
+
+    if (path === "/api/subtitles" && request.method === "GET") {
+      const imdbId = url.searchParams.get("imdbId") || "";
+      const season = url.searchParams.get("season") || "";
+      const episode = url.searchParams.get("episode") || "";
+      const subtitles = await fetchOpenSubtitlesV3(imdbId, season, episode);
+      return jsonResponse({ subtitles });
+    }
+
+    if (path === "/api/sub-vtt" && request.method === "GET") {
+      const subUrl = url.searchParams.get("url");
+      if (!subUrl) return new Response("Missing url", { status: 400 });
+      return await proxySubtitleAsVtt(subUrl);
+    }
+
+    if (path === "/api/cache/item" && request.method === "DELETE") {
+      const key = url.searchParams.get("key");
+      if (kv && key) await kv.delete(key);
+      return jsonResponse({ ok: true });
+    }
+
+    if (env?.ASSETS && path !== "/") {
+      return env.ASSETS.fetch(request);
+    }
+
+    return new Response(renderFebCineBoxHtml(), {
+      headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+    });
+  },
+};
+
+// ============================================================================
+// FEBCINEBOX FRONTEND (BRUDDLE LIGHT & DARK + WORLD COLOR THEME + SHAKA PLAYER)
+// ============================================================================
+function renderFebCineBoxHtml() {
   return `<!DOCTYPE html>
 <html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
-  <title>FebCineBox — Cookie World Host & Player</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FebCineBox</title>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/shaka-player/5.3.7/shaka-player.compiled.js"></script>
   <style>
     :root {
-      --world-accent: #9B8AFB;
-      --world-accent-soft: color-mix(in srgb, var(--world-accent) 18%, transparent);
-      --world-accent-contrast: #121215;
-
-      /* Bruddle Refined Neo-Brutalist Light Mode */
+      --world-color: #9B8AFB;
+      --world-soft: color-mix(in srgb, var(--world-color) 18%, transparent);
       --bg: #FAF8F5;
       --surface: #FFFFFF;
       --surface-alt: #F3EFEA;
-      --pastel-pink: #FBD5D5;
-      --pastel-blue: #D3F1FA;
-      --pastel-yellow: #FDF3C7;
-      --pastel-mint: #D7F5E3;
       --text: #16161A;
-      --text-muted: #5C5C66;
+      --muted: #5C5C66;
       --border: #18181B;
       --shadow: 3px 3px 0px #18181B;
       --shadow-sm: 2px 2px 0px #18181B;
       --radius: 12px;
       --radius-sm: 8px;
     }
-
     html[data-theme="dark"] {
-      /* Bruddle Refined Neo-Brutalist Dark Mode */
       --bg: #121215;
       --surface: #1B1B20;
       --surface-alt: #24242B;
-      --pastel-pink: #2E2023;
-      --pastel-blue: #1D2B32;
-      --pastel-yellow: #2D291C;
-      --pastel-mint: #1C2D24;
       --text: #F4F4F6;
-      --text-muted: #9E9EA9;
+      --muted: #9E9EA9;
       --border: #383842;
       --shadow: 3px 3px 0px #09090B;
       --shadow-sm: 2px 2px 0px #09090B;
     }
-
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
       font-family: 'Plus Jakarta Sans', sans-serif;
       background: var(--bg);
       color: var(--text);
-      min-height: 100vh;
-      padding-bottom: 78px;
-      transition: background 0.2s ease, color 0.2s ease;
+      padding-bottom: 76px;
     }
-
-    /* Sticky Top Header & Compact Cookie World Bar */
     .topbar {
-      position: sticky;
-      top: 0;
-      z-index: 40;
-      background: var(--surface);
-      border-bottom: 1.5px solid var(--border);
+      position: sticky; top: 0; z-index: 40;
+      background: var(--surface); border-bottom: 1.5px solid var(--border);
       padding: 10px 14px;
     }
-    .topbar-row1 {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      margin-bottom: 10px;
-    }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-weight: 800;
-      font-size: 1.05rem;
-      letter-spacing: -0.02em;
-    }
-    .brand-dot {
-      width: 14px;
-      height: 14px;
-      border-radius: 4px;
-      background: var(--world-accent);
-      border: 1.5px solid var(--border);
-      box-shadow: 1.5px 1.5px 0px var(--border);
-    }
-    .top-actions {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-
-    /* Neo-Brutalist Buttons & Pills */
+    .row-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 1.05rem; }
+    .brand-sq { width: 14px; height: 14px; border-radius: 4px; background: var(--world-color); border: 1.5px solid var(--border); box-shadow: 1.5px 1.5px 0 var(--border); }
     .btn {
-      font-family: inherit;
-      font-weight: 700;
-      font-size: 0.78rem;
-      padding: 6px 11px;
-      border-radius: var(--radius-sm);
-      border: 1.5px solid var(--border);
-      background: var(--surface);
-      color: var(--text);
-      box-shadow: var(--shadow-sm);
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      transition: transform 0.1s ease, box-shadow 0.1s ease;
+      font-family: inherit; font-weight: 700; font-size: 0.76rem; padding: 6px 10px;
+      border-radius: var(--radius-sm); border: 1.5px solid var(--border);
+      background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); cursor: pointer;
     }
-    .btn:active {
-      transform: translate(1.5px, 1.5px);
-      box-shadow: 0 0 0 var(--border);
-    }
-    .btn-accent {
-      background: var(--world-accent);
-      color: #121215;
-    }
+    .btn-accent { background: var(--world-color); color: #121215; }
     .btn-sm { padding: 4px 8px; font-size: 0.72rem; }
-
-    /* Compact Cookie World Switcher Strip */
-    .world-strip {
-      display: flex;
-      align-items: center;
-      gap: 7px;
-      overflow-x: auto;
-      padding-bottom: 4px;
-      scrollbar-width: none;
+    .strip { display: flex; gap: 7px; overflow-x: auto; padding-bottom: 4px; scrollbar-width: none; }
+    .strip::-webkit-scrollbar { display: none; }
+    .pill {
+      flex: 0 0 auto; display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 11px; border-radius: 999px; border: 1.5px solid var(--border);
+      background: var(--surface-alt); color: var(--text); font-weight: 700; font-size: 0.75rem; cursor: pointer;
     }
-    .world-strip::-webkit-scrollbar { display: none; }
-    .world-pill {
-      flex: 0 0 auto;
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 5px 11px;
-      border-radius: 999px;
-      border: 1.5px solid var(--border);
-      background: var(--surface-alt);
-      color: var(--text);
-      font-weight: 700;
-      font-size: 0.76rem;
-      cursor: pointer;
+    .pill.active { background: var(--world-color); color: #121215; box-shadow: var(--shadow-sm); }
+    .dot { width: 9px; height: 9px; border-radius: 50%; border: 1px solid #18181B; }
+    .quota-strip {
+      margin-top: 8px; padding: 6px 10px; border-radius: var(--radius-sm);
+      border: 1.5px solid var(--border); background: var(--world-soft);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 0.74rem;
     }
-    .world-pill.active {
-      background: var(--world-accent);
-      color: #121215;
-      box-shadow: var(--shadow-sm);
-    }
-    .world-swatch {
-      width: 9px;
-      height: 9px;
-      border-radius: 50%;
-      border: 1px solid #18181B;
-    }
-
-    /* Compact Live Quota Strip for Selected World */
-    .quota-bar-wrap {
-      margin-top: 8px;
-      padding: 7px 10px;
-      border-radius: var(--radius-sm);
-      border: 1.5px solid var(--border);
-      background: var(--world-accent-soft);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      font-size: 0.74rem;
-    }
-    .quota-progress {
-      flex: 1;
-      height: 8px;
-      border-radius: 999px;
-      border: 1.5px solid var(--border);
-      background: var(--surface);
-      overflow: hidden;
-      max-width: 160px;
-    }
-    .quota-fill {
-      height: 100%;
-      background: var(--world-accent);
-      width: 0%;
-      transition: width 0.3s ease;
-    }
-
-    /* Main Container */
-    .container {
-      max-width: 1120px;
-      margin: 0 auto;
-      padding: 14px;
-    }
-
-    /* Search & Category Chips */
-    .search-box {
-      display: flex;
-      gap: 8px;
-      margin-bottom: 12px;
-    }
+    .q-track { flex: 1; max-width: 150px; height: 8px; border-radius: 999px; border: 1.5px solid var(--border); background: var(--surface); overflow: hidden; }
+    .q-fill { height: 100%; background: var(--world-color); width: 0%; }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 14px; }
     .input {
-      width: 100%;
-      font-family: inherit;
-      font-size: 0.86rem;
-      font-weight: 600;
-      padding: 9px 12px;
-      border-radius: var(--radius-sm);
-      border: 1.5px solid var(--border);
-      background: var(--surface);
-      color: var(--text);
-      box-shadow: var(--shadow-sm);
-      outline: none;
+      width: 100%; font-family: inherit; font-weight: 600; font-size: 0.85rem;
+      padding: 8px 11px; border-radius: var(--radius-sm); border: 1.5px solid var(--border);
+      background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm);
     }
-    .input:focus {
-      border-color: var(--world-accent);
-    }
-
-    .cat-pills {
-      display: flex;
-      gap: 7px;
-      overflow-x: auto;
-      padding-bottom: 8px;
-      margin-bottom: 12px;
-      scrollbar-width: none;
-    }
-    .cat-pill {
-      flex: 0 0 auto;
-      padding: 6px 12px;
-      border-radius: var(--radius-sm);
-      border: 1.5px solid var(--border);
-      background: var(--surface);
-      color: var(--text);
-      font-weight: 700;
-      font-size: 0.76rem;
-      cursor: pointer;
-    }
-    .cat-pill.active {
-      background: var(--world-accent);
-      color: #121215;
-      box-shadow: var(--shadow-sm);
-    }
-
-    /* Media Grid */
-    .section-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin: 10px 0 10px;
-    }
-    .section-title {
-      font-size: 1rem;
-      font-weight: 800;
-      letter-spacing: -0.02em;
-    }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(152px, 1fr));
-      gap: 12px;
-    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; margin-top: 10px; }
     .card {
-      background: var(--surface);
-      border: 1.5px solid var(--border);
-      border-radius: var(--radius);
-      box-shadow: var(--shadow);
-      overflow: hidden;
-      display: flex;
-      flex-direction: column;
+      background: var(--surface); border: 1.5px solid var(--border); border-radius: var(--radius);
+      box-shadow: var(--shadow); overflow: hidden; display: flex; flex-direction: column;
     }
-    .poster-wrap {
-      position: relative;
-      aspect-ratio: 2 / 3;
-      background: var(--surface-alt);
-      border-bottom: 1.5px solid var(--border);
+    .poster { aspect-ratio: 2/3; position: relative; background: var(--surface-alt); border-bottom: 1.5px solid var(--border); }
+    .poster img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .star-btn {
+      position: absolute; top: 6px; right: 6px; width: 28px; height: 28px; border-radius: 7px;
+      border: 1.5px solid var(--border); background: var(--surface); color: var(--text); font-weight: 800; cursor: pointer;
     }
-    .poster-wrap img {
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-      display: block;
+    .star-btn.on { background: var(--world-color); color: #121215; }
+    .card-b { padding: 8px; display: flex; flex-direction: column; gap: 6px; flex: 1; }
+    .title { font-weight: 800; font-size: 0.82rem; line-height: 1.25; }
+    .meta { font-family: 'JetBrains Mono', monospace; font-size: 0.68rem; color: var(--muted); }
+    .drawer, .player-box {
+      background: var(--surface); border: 1.5px solid var(--border); border-radius: var(--radius);
+      box-shadow: var(--shadow); padding: 12px; margin-bottom: 14px;
     }
-    .fav-btn {
-      position: absolute;
-      top: 7px;
-      right: 7px;
-      width: 30px;
-      height: 30px;
-      border-radius: 8px;
-      border: 1.5px solid var(--border);
-      background: var(--surface);
-      color: var(--text);
-      font-weight: 800;
-      cursor: pointer;
-      display: grid;
-      place-items: center;
-      box-shadow: var(--shadow-sm);
+    video { width: 100%; aspect-ratio: 16/9; background: #000; border-radius: var(--radius-sm); border: 1.5px solid var(--border); }
+    .q-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; align-items: center; }
+    .q-btn {
+      padding: 4px 10px; border-radius: 6px; border: 1.5px solid var(--border);
+      background: var(--surface-alt); color: var(--text); font-family: 'JetBrains Mono', monospace;
+      font-size: 0.72rem; font-weight: 700; cursor: pointer;
     }
-    .fav-btn.is-fav {
-      background: var(--world-accent);
-      color: #121215;
-    }
-    .card-body {
-      padding: 9px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      flex: 1;
-    }
-    .meta-row {
-      display: flex;
-      gap: 5px;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 0.68rem;
-      color: var(--text-muted);
-    }
-    .badge {
-      padding: 1px 5px;
-      border-radius: 4px;
-      border: 1px solid var(--border);
-      background: var(--surface-alt);
-      color: var(--text);
-      font-weight: 700;
-    }
-    .card-title {
-      font-size: 0.84rem;
-      font-weight: 800;
-      line-height: 1.25;
-      display: -webkit-box;
-      -webkit-line-clamp: 2;
-      -webkit-box-orient: vertical;
-      overflow: hidden;
-    }
-    .card-actions {
-      margin-top: auto;
-      display: flex;
-      gap: 5px;
-    }
-    .card-actions .btn {
-      flex: 1;
-      justify-content: center;
-    }
-
-    /* Seasons & Episodes Drawer */
-    .drawer {
-      background: var(--surface);
-      border: 1.5px solid var(--border);
-      border-radius: var(--radius);
-      box-shadow: var(--shadow);
-      padding: 12px;
-      margin-bottom: 16px;
-    }
-    .season-pills {
-      display: flex;
-      gap: 6px;
-      overflow-x: auto;
-      padding: 8px 0;
-    }
-    .ep-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-      gap: 8px;
-      margin-top: 10px;
-    }
-    .ep-card {
-      border: 1.5px solid var(--border);
-      border-radius: var(--radius-sm);
-      background: var(--surface-alt);
-      padding: 8px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-
-    /* Custom Neo-Brutalist Video Player Stage */
-    .player-shell {
-      background: var(--surface);
-      border: 1.5px solid var(--border);
-      border-radius: var(--radius);
-      box-shadow: var(--shadow);
-      overflow: hidden;
-      margin-bottom: 16px;
-    }
-    .video-frame {
-      position: relative;
-      background: #09090B;
-      aspect-ratio: 16 / 9;
-      width: 100%;
-    }
-    video {
-      width: 100%;
-      height: 100%;
-      display: block;
-      background: #000;
-    }
-    .player-controls {
-      padding: 10px 12px;
-      border-top: 1.5px solid var(--border);
-      background: var(--surface);
-      display: flex;
-      flex-direction: column;
-      gap: 9px;
-    }
-    .scrub-row {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 0.72rem;
-    }
-    .scrub-bar {
-      flex: 1;
-      accent-color: var(--world-accent);
-      cursor: pointer;
-    }
-    .quality-strip {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 6px;
-      padding: 8px 10px;
-      border-radius: var(--radius-sm);
-      border: 1.5px solid var(--border);
-      background: var(--surface-alt);
-    }
-    .q-pill {
-      padding: 4px 10px;
-      border-radius: 6px;
-      border: 1.5px solid var(--border);
-      background: var(--surface);
-      color: var(--text);
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 0.74rem;
-      font-weight: 700;
-      cursor: pointer;
-    }
-    .q-pill.active {
-      background: var(--world-accent);
-      color: #121215;
-      box-shadow: var(--shadow-sm);
-    }
-
-    /* Bottom Navigation */
+    .q-btn.active { background: var(--world-color); color: #121215; }
     .bottom-nav {
-      position: fixed;
-      bottom: 0;
-      left: 0;
-      right: 0;
-      z-index: 40;
-      background: var(--surface);
-      border-top: 1.5px solid var(--border);
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      height: 58px;
+      position: fixed; bottom: 0; left: 0; right: 0; z-index: 40; height: 56px;
+      display: grid; grid-template-columns: repeat(3, 1fr);
+      background: var(--surface); border-top: 1.5px solid var(--border);
     }
-    .nav-item {
-      border: none;
-      border-right: 1.5px solid var(--border);
-      background: var(--surface);
-      color: var(--text);
-      font-family: inherit;
-      font-weight: 800;
-      font-size: 0.82rem;
-      cursor: pointer;
+    .nav-b { border: none; border-right: 1.5px solid var(--border); background: var(--surface); color: var(--text); font-weight: 800; cursor: pointer; }
+    .nav-b:last-child { border-right: none; }
+    .nav-b.active { background: var(--world-color); color: #121215; }
+    .modal-bg {
+      position: fixed; inset: 0; z-index: 60; background: rgba(0,0,0,0.65);
+      display: none; align-items: center; justify-content: center; padding: 14px;
     }
-    .nav-item:last-child { border-right: none; }
-    .nav-item.active {
-      background: var(--world-accent);
-      color: #121215;
-    }
-
-    /* Modals */
-    .modal-backdrop {
-      position: fixed;
-      inset: 0;
-      z-index: 60;
-      background: rgba(12, 12, 15, 0.65);
-      display: none;
-      align-items: center;
-      justify-content: center;
-      padding: 14px;
-    }
-    .modal-backdrop.open { display: flex; }
+    .modal-bg.open { display: flex; }
     .modal {
-      width: 100%;
-      max-width: 560px;
-      max-height: 86vh;
-      overflow-y: auto;
-      background: var(--surface);
-      border: 1.5px solid var(--border);
-      border-radius: var(--radius);
-      box-shadow: var(--shadow);
-      padding: 14px;
-    }
-    .world-card-item {
-      padding: 10px;
-      border-radius: var(--radius-sm);
-      border: 1.5px solid var(--border);
-      background: var(--surface-alt);
-      margin-bottom: 8px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-    .toast {
-      position: fixed;
-      bottom: 70px;
-      left: 50%;
-      transform: translateX(-50%);
-      z-index: 80;
-      padding: 8px 14px;
-      border-radius: 999px;
-      border: 1.5px solid var(--border);
-      background: var(--world-accent);
-      color: #121215;
-      font-weight: 800;
-      font-size: 0.78rem;
-      box-shadow: var(--shadow);
-      display: none;
+      width: 100%; max-width: 560px; max-height: 85vh; overflow-y: auto;
+      background: var(--surface); border: 1.5px solid var(--border); border-radius: var(--radius);
+      box-shadow: var(--shadow); padding: 14px;
     }
   </style>
 </head>
 <body>
-
-  <!-- TOP BAR: BRAND, THEME, FAVORITES BUTTON, COMPACT COOKIE WORLD SWITCHER & LIVE QUOTA -->
   <header class="topbar">
-    <div class="topbar-row1">
+    <div class="row-top">
       <div class="brand">
-        <span class="brand-dot"></span>
+        <span class="brand-sq"></span>
         <span>FebCineBox</span>
-        <span id="activeWorldBadge" class="badge">Main World</span>
+        <span class="pill active" id="activeWorldTag" style="padding:2px 8px; font-size:0.7rem;">Main World</span>
       </div>
-      <div class="top-actions">
-        <button class="btn btn-sm" id="openFavoritesBtn" title="Cookie World Favorites">★ Favorites (<span id="favCountBadge">0</span>)</button>
-        <button class="btn btn-sm" id="themeToggleBtn">Dark</button>
-        <button class="btn btn-sm btn-accent" id="openWorldsModalBtn">+ Worlds</button>
+      <div style="display:flex; gap:6px;">
+        <button class="btn btn-sm" id="openFavsBtn">★ Favorites (<span id="favCount">0</span>)</button>
+        <button class="btn btn-sm" id="themeBtn">Dark</button>
+        <button class="btn btn-sm btn-accent" id="openWorldsBtn">+ Worlds</button>
       </div>
     </div>
-
-    <div class="world-strip" id="worldStrip"></div>
-
-    <div class="quota-bar-wrap">
-      <div>
-        <strong id="quotaWorldLabel">Main World</strong>:
-        <span id="quotaText">Tap Check Quota</span>
-      </div>
-      <div class="quota-progress">
-        <div class="quota-fill" id="quotaFill"></div>
-      </div>
+    <div class="strip" id="worldStrip"></div>
+    <div class="quota-strip">
+      <div><strong id="qWorldName">Main World</strong>: <span id="qStatusText">Tap Check Quota</span></div>
+      <div class="q-track"><div class="q-fill" id="qFill"></div></div>
       <button class="btn btn-sm" id="checkQuotaBtn">Check Quota</button>
     </div>
   </header>
 
-  <!-- MAIN VIEWPORT -->
-  <main class="container">
-
-    <!-- TAB 1: DISCOVERY (TRENDING, TMDB POPULAR, CATALOGS & SEASONS/EPISODES) -->
-    <section id="viewDiscover">
-      <div class="search-box">
-        <input class="input" id="searchInput" type="text" placeholder="Search movies & TV shows on TMDB..." />
+  <main class="wrap">
+    <section id="tabDiscover">
+      <div style="display:flex; gap:8px; margin-bottom:10px;">
+        <input class="input" id="searchInput" placeholder="Search movies & shows..." />
         <button class="btn btn-accent" id="searchBtn">Search</button>
       </div>
-
-      <div class="cat-pills" id="catPills">
-        <button class="cat-pill active" data-endpoint="/trending/all/day">Trending Today</button>
-        <button class="cat-pill" data-endpoint="/movie/popular">Popular Movies</button>
-        <button class="cat-pill" data-endpoint="/tv/popular">Popular TV</button>
-        <button class="cat-pill" data-endpoint="/movie/top_rated">Top Rated Movies</button>
-        <button class="cat-pill" data-endpoint="/tv/top_rated">Top Rated TV</button>
+      <div class="strip" id="catStrip" style="margin-bottom:10px;">
+        <button class="pill active" data-ep="/trending/all/day">Trending</button>
+        <button class="pill" data-ep="/movie/popular">Popular Movies</button>
+        <button class="pill" data-ep="/tv/popular">Popular TV</button>
+        <button class="pill" data-ep="/movie/top_rated">Top Rated Movies</button>
+        <button class="pill" data-ep="/tv/top_rated">Top Rated TV</button>
       </div>
-
-      <!-- Seasons & Episodes Drawer (Opens when a TV Show is selected) -->
-      <div id="seriesDrawer" class="drawer" style="display:none;"></div>
-
-      <div class="section-head">
-        <h2 class="section-title" id="catalogHeading">Trending Today</h2>
-        <span class="meta-row" id="kvSyncStatus">Syncing...</span>
-      </div>
+      <div id="tvDrawer" class="drawer" style="display:none;"></div>
+      <h2 id="catHeading" style="font-size:1rem; font-weight:800;">Trending</h2>
       <div class="grid" id="catalogGrid"></div>
     </section>
 
-    <!-- TAB 2: PLAYER & STREAM ENGINE -->
-    <section id="viewPlayer" style="display:none;">
-      <div class="player-shell">
-        <div class="video-frame">
-          <video id="videoEl" playsinline crossorigin="anonymous"></video>
+    <section id="tabPlayer" style="display:none;">
+      <div class="player-box">
+        <video id="video" controls playsinline crossorigin="anonymous"></video>
+        <div style="margin-top:8px; display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <div>
+            <div id="playerTitle" style="font-weight:800;">No stream loaded</div>
+            <div id="playerMeta" class="meta">Select a movie/episode or play from Cached</div>
+          </div>
+          <a id="extPlayerBtn" class="btn btn-sm btn-accent" href="#" target="_blank">External MKV Player</a>
         </div>
-        <div class="player-controls">
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-            <div>
-              <strong id="nowPlayingTitle">Select a title to play</strong>
-              <div class="meta-row" id="nowPlayingMeta">Ready</div>
-            </div>
-            <div style="display:flex; gap:6px; flex-wrap:wrap;">
-              <button class="btn btn-sm" id="playPauseBtn">Play / Pause</button>
-              <button class="btn btn-sm" id="seekBackBtn">-10s</button>
-              <button class="btn btn-sm" id="seekFwdBtn">+10s</button>
-              <button class="btn btn-sm" id="fullscreenBtn">Fullscreen</button>
-              <a class="btn btn-sm btn-accent" id="externalPlayLink" href="#" target="_blank">Open External MKV</a>
-            </div>
-          </div>
-
-          <div class="scrub-row">
-            <span id="timeCur">00:00</span>
-            <input type="range" class="scrub-bar" id="scrubBar" min="0" max="100" value="0" step="0.1" />
-            <span id="timeDur">00:00</span>
-          </div>
-
-          <!-- QUALITY SWITCHER RIGHT UNDER THE PLAYER (ORG, 4K, 1080p, 720p, 360p) -->
-          <div class="quality-strip">
-            <span style="font-size:0.74rem; font-weight:800;">Quality:</span>
-            <div id="qualityButtons" style="display:flex; gap:5px; flex-wrap:wrap;"></div>
-          </div>
-
-          <!-- SUBTITLE SELECTOR (FEBBOX + OPENSUBTITLES V3) -->
-          <div class="quality-strip">
-            <span style="font-size:0.74rem; font-weight:800;">Subtitles:</span>
-            <select class="input" id="subtitleSelect" style="max-width:280px; padding:4px 8px; font-size:0.75rem;">
-              <option value="">Off</option>
-            </select>
-            <button class="btn btn-sm" id="subDelayMinus">-0.5s</button>
-            <span id="subOffsetLabel" class="meta-row">0.0s</span>
-            <button class="btn btn-sm" id="subDelayPlus">+0.5s</button>
-          </div>
+        <div class="q-row" id="qualityBar"></div>
+        <div class="q-row">
+          <strong style="font-size:0.74rem;">Subtitles (OS v3):</strong>
+          <select id="subSelect" class="input" style="max-width:260px; padding:4px 8px; font-size:0.74rem;">
+            <option value="">Off</option>
+          </select>
         </div>
       </div>
     </section>
 
-    <!-- TAB 3: HOSTED / CACHED LINKS FOR ACTIVE COOKIE WORLD -->
-    <section id="viewCached" style="display:none;">
-      <div class="section-head">
-        <h2 class="section-title">Hosted & Cached in <span id="cachedWorldName">Main World</span></h2>
-        <button class="btn btn-sm" id="clearWorldCacheBtn">Clear World Cache</button>
-      </div>
+    <section id="tabCached" style="display:none;">
+      <h2 style="font-size:1rem; font-weight:800;">Cached in <span id="cachedWorldLabel">Main World</span></h2>
       <div class="grid" id="cachedGrid"></div>
     </section>
-
   </main>
 
-  <!-- BOTTOM NAVIGATION -->
   <nav class="bottom-nav">
-    <button class="nav-item active" data-tab="discover">Discover</button>
-    <button class="nav-item" data-tab="player">Player</button>
-    <button class="nav-item" data-tab="cached">Cached (<span id="cachedCountBadge">0</span>)</button>
+    <button class="nav-b active" data-tab="discover">Discover</button>
+    <button class="nav-b" data-tab="player">Player</button>
+    <button class="nav-b" data-tab="cached">Cached (<span id="cachedCount">0</span>)</button>
   </nav>
 
-  <!-- COOKIE WORLDS MANAGER MODAL -->
-  <div class="modal-backdrop" id="worldsModal">
+  <!-- Worlds Modal -->
+  <div class="modal-bg" id="worldsModal">
     <div class="modal">
-      <div class="section-head">
-        <h3 class="section-title">Manage Cookie Worlds</h3>
-        <button class="btn btn-sm" id="closeWorldsModalBtn">Close [x]</button>
+      <div class="row-top">
+        <strong>Cookie Worlds</strong>
+        <button class="btn btn-sm" onclick="closeModal('worldsModal')">Close</button>
       </div>
-
-      <div style="display:grid; gap:8px; margin-bottom:14px; padding:10px; border:1.5px solid var(--border); border-radius:var(--radius-sm); background:var(--pastel-yellow);">
-        <strong style="font-size:0.8rem;">Create New Cookie World</strong>
-        <input class="input" id="newWorldName" placeholder="World Name (e.g. Pod, Tyler, MATT)" />
+      <div style="display:grid; gap:8px; margin-bottom:12px;">
+        <input class="input" id="wName" placeholder="World Name (e.g. Pod, Tyler, MATT)" />
         <div style="display:flex; gap:8px; align-items:center;">
-          <label style="font-size:0.76rem; font-weight:700;">Universal World Color:</label>
-          <input type="color" id="newWorldColor" value="#86EFAC" style="width:44px; height:32px; border:1.5px solid var(--border); border-radius:6px;" />
+          <span style="font-size:0.76rem; font-weight:700;">World Color:</span>
+          <input type="color" id="wColor" value="#86EFAC" />
         </div>
-        <input class="input" id="newWorldCookie" placeholder="Paste FebBox UI cookie (ui=...)" />
-        <button class="btn btn-accent" id="addWorldBtn">Save Cookie World</button>
+        <input class="input" id="wCookie" placeholder="FebBox UI cookie (ui=...)" />
+        <button class="btn btn-accent" id="saveWorldBtn">Add Cookie World</button>
       </div>
-
       <div id="worldsList"></div>
     </div>
   </div>
 
-  <!-- PER-WORLD FAVORITES MODAL (OPENS ACTIVE WORLD FIRST, ALLOWS SWITCHING TO INSPECT OTHERS) -->
-  <div class="modal-backdrop" id="favoritesModal">
+  <!-- Per-World Favorites Modal -->
+  <div class="modal-bg" id="favsModal">
     <div class="modal">
-      <div class="section-head">
-        <h3 class="section-title">World Favorites</h3>
-        <button class="btn btn-sm" id="closeFavoritesModalBtn">Close [x]</button>
+      <div class="row-top">
+        <strong>World Favorites</strong>
+        <button class="btn btn-sm" onclick="closeModal('favsModal')">Close</button>
       </div>
-      <p style="font-size:0.76rem; color:var(--text-muted); margin-bottom:8px;">
-        Viewing favorites per Cookie World. Switch worlds to play titles saved in another world.
-      </p>
-      <div class="world-strip" id="favWorldTabs" style="margin-bottom:10px;"></div>
-      <div class="grid" id="favModalGrid"></div>
+      <div class="strip" id="favWorldTabs" style="margin-bottom:10px;"></div>
+      <div class="grid" id="favGrid"></div>
     </div>
   </div>
 
-  <div class="toast" id="toast"></div>
-
   <script>
-    // =========================================================================
-    // APP STATE & UNIVERSAL COOKIE WORLD THEMING
-    // =========================================================================
-    const TMDB_IMG = "https://image.tmdb.org/t/p/w500";
-    let appState = {
-      activeWorldId: "world-default",
-      worlds: [
-        {
-          id: "world-default",
-          name: "Main World",
-          color: "#9B8AFB",
-          cookie: "",
-          quota: null,
-          favorites: [],
-          cached: []
-        }
-      ]
-    };
+    let state = { cookies: [], activeCookieId: "world", vaultFavorites: {}, universalFavorites: [], cached: [] };
+    let catalog = [];
+    let activeTv = null;
+    let currentSession = null;
+    let shakaPlayer = null;
+    let inspectedFavWorld = null;
 
-    let currentCatalogItems = [];
-    let activeSeries = null;
-    let activeSeasonEpisodes = [];
-    let currentPlayerSession = null;
-    let shakaInstance = null;
-    let subOffsetSeconds = 0;
-    let inspectedFavWorldId = null;
+    const getWorld = () => state.cookies.find(c => c.id === state.activeCookieId) || state.cookies[0];
+    const closeModal = (id) => document.getElementById(id).classList.remove("open");
 
-    function getActiveWorld() {
-      return appState.worlds.find(w => w.id === appState.activeWorldId) || appState.worlds[0];
+    function applyTheme() {
+      const w = getWorld();
+      if (!w) return;
+      document.documentElement.style.setProperty("--world-color", w.color || "#9B8AFB");
+      document.getElementById("activeWorldTag").textContent = w.name;
+      document.getElementById("qWorldName").textContent = w.name;
+      document.getElementById("cachedWorldLabel").textContent = w.name;
+      const favs = state.vaultFavorites?.[w.id] || [];
+      document.getElementById("favCount").textContent = favs.length;
+      document.getElementById("cachedCount").textContent = (state.cached || []).length;
     }
 
-    function applyWorldTheme(world) {
-      if (!world) return;
-      document.documentElement.style.setProperty("--world-accent", world.color || "#9B8AFB");
-      document.getElementById("activeWorldBadge").textContent = world.name;
-      document.getElementById("cachedWorldName").textContent = world.name;
-      document.getElementById("quotaWorldLabel").textContent = world.name;
-      document.getElementById("favCountBadge").textContent = (world.favorites || []).length;
-      document.getElementById("cachedCountBadge").textContent = (world.cached || []).length;
-      renderQuotaDisplay(world.quota);
-    }
-
-    function showToast(msg) {
-      const el = document.getElementById("toast");
-      el.textContent = msg;
-      el.style.display = "block";
-      clearTimeout(window.__toastTimer);
-      window.__toastTimer = setTimeout(() => { el.style.display = "none"; }, 2600);
-    }
-
-    async function initState() {
-      const savedTheme = localStorage.getItem("febcinebox_theme") || "light";
+    async function boot() {
+      const savedTheme = localStorage.getItem("fcb_theme") || "light";
       document.documentElement.setAttribute("data-theme", savedTheme);
-      document.getElementById("themeToggleBtn").textContent = savedTheme === "dark" ? "Light" : "Dark";
+      document.getElementById("themeBtn").textContent = savedTheme === "dark" ? "Light" : "Dark";
 
-      try {
-        const localCache = localStorage.getItem("febcinebox_state");
-        if (localCache) appState = JSON.parse(localCache);
-
-        const res = await fetch("/api/state");
-        const remote = await res.json();
-        if (remote && Array.isArray(remote.worlds) && remote.worlds.length) {
-          appState = remote;
-        }
-        document.getElementById("kvSyncStatus").textContent = remote.kvConnected ? "KV Synced" : "Local Mode";
-      } catch {
-        document.getElementById("kvSyncStatus").textContent = "Offline Cache";
-      }
-
+      const res = await fetch("/api/state");
+      state = await res.json();
       renderWorldStrip();
-      applyWorldTheme(getActiveWorld());
-      renderCachedGrid();
-      loadCatalog("/trending/all/day", "Trending Today");
-    }
-
-    async function persistState() {
-      localStorage.setItem("febcinebox_state", JSON.stringify(appState));
-      try {
-        await fetch("/api/state", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(appState)
-        });
-      } catch (_) {}
-    }
-
-    function switchWorld(worldId) {
-      appState.activeWorldId = worldId;
-      const world = getActiveWorld();
-      applyWorldTheme(world);
-      renderWorldStrip();
-      renderCatalogGrid();
-      renderCachedGrid();
-      persistState();
-      showToast(\`Switched to \${world.name}\`);
-      if (world.cookie && !world.quota) {
-        checkActiveWorldQuota();
-      }
+      applyTheme();
+      renderCached();
+      loadCatalog("/trending/all/day", "Trending");
     }
 
     function renderWorldStrip() {
       const strip = document.getElementById("worldStrip");
       strip.innerHTML = "";
-      appState.worlds.forEach(w => {
-        const btn = document.createElement("button");
-        btn.className = "world-pill" + (w.id === appState.activeWorldId ? " active" : "");
-        btn.innerHTML = \`<span class="world-swatch" style="background:\${w.color}"></span><span>\${escapeHtml(w.name)}</span>\`;
-        btn.onclick = () => switchWorld(w.id);
-        strip.appendChild(btn);
+      state.cookies.forEach(w => {
+        const b = document.createElement("button");
+        b.className = "pill" + (w.id === state.activeCookieId ? " active" : "");
+        b.innerHTML = \`<span class="dot" style="background:\${w.color}"></span><span>\${w.name}</span>\`;
+        b.onclick = () => switchWorld(w.id);
+        strip.appendChild(b);
       });
     }
 
-    // =========================================================================
-    // QUOTA CHECKER FOR SELECTED COOKIE WORLD
-    // =========================================================================
-    function renderQuotaDisplay(q) {
-      const txt = document.getElementById("quotaText");
-      const fill = document.getElementById("quotaFill");
-      if (!q || !q.ok) {
-        txt.textContent = q && q.error ? q.error : "Tap Check Quota";
-        fill.style.width = "0%";
-        return;
-      }
-      txt.textContent = \`\${q.leftGb} GB left / \${q.totalGb} GB (\${q.latencyMs}ms)\`;
-      fill.style.width = \`\${Math.max(4, 100 - q.percentUsed)}%\`;
-    }
-
-    async function checkActiveWorldQuota() {
-      const world = getActiveWorld();
-      if (!world.cookie) {
-        showToast("Add a FebBox UI cookie in + Worlds first");
-        return;
-      }
-      document.getElementById("quotaText").textContent = "Checking...";
-      const res = await fetch("/api/quota", {
+    async function switchWorld(id) {
+      state.activeCookieId = id;
+      await fetch("/api/cookies/active", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cookie: world.cookie })
+        body: JSON.stringify({ activeCookieId: id })
+      });
+      const st = await (await fetch("/api/state")).json();
+      state = st;
+      renderWorldStrip();
+      applyTheme();
+      renderCatalog();
+      renderCached();
+    }
+
+    document.getElementById("checkQuotaBtn").onclick = async () => {
+      const w = getWorld();
+      document.getElementById("qStatusText").textContent = "Checking...";
+      const res = await fetch("/api/cookies/quota", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cookieId: w.id })
       });
       const data = await res.json();
-      world.quota = data;
-      renderQuotaDisplay(data);
-      persistState();
+      const q = data.quotas?.[w.id];
+      if (!q?.configured) {
+        document.getElementById("qStatusText").textContent = "No cookie set";
+        return;
+      }
+      if (!q.healthy && !q.isVip) {
+        document.getElementById("qStatusText").textContent = q.status;
+        return;
+      }
+      const pct = q.limitGB > 0 ? Math.max(4, Math.min(100, (q.remainingGB / q.limitGB) * 100)) : 100;
+      document.getElementById("qStatusText").textContent = q.isVip ? "VIP" : \`\${q.remainingGB} / \${q.limitGB} GB left\`;
+      document.getElementById("qFill").style.width = pct + "%";
+    };
+
+    async function loadCatalog(endpoint, heading, q = "") {
+      document.getElementById("catHeading").textContent = heading;
+      const u = new URL("/api/tmdb/catalog", location.origin);
+      u.searchParams.set("endpoint", endpoint);
+      if (q) u.searchParams.set("q", q);
+      const data = await (await fetch(u)).json();
+      catalog = data.results || [];
+      renderCatalog();
     }
 
-    document.getElementById("checkQuotaBtn").onclick = checkActiveWorldQuota;
-
-    // =========================================================================
-    // TMDB CATALOGS, SEARCH & SEASONS/EPISODES PICKER
-    // =========================================================================
-    async function loadCatalog(endpoint, label, query = "") {
-      document.getElementById("catalogHeading").textContent = label;
+    function renderCatalog() {
       const grid = document.getElementById("catalogGrid");
-      grid.innerHTML = "<p>Loading catalog...</p>";
-      const url = new URL("/api/tmdb", location.origin);
-      url.searchParams.set("endpoint", endpoint);
-      if (query) url.searchParams.set("query", query);
-      const res = await fetch(url);
-      const data = await res.json();
-      currentCatalogItems = (data.results || []).filter(i => i.media_type !== "person");
-      renderCatalogGrid();
-    }
-
-    function renderCatalogGrid() {
-      const grid = document.getElementById("catalogGrid");
-      const world = getActiveWorld();
-      const favIds = new Set((world.favorites || []).map(f => \`\${f.type}-\${f.id}\`));
+      const w = getWorld();
+      const favSet = new Set((state.vaultFavorites?.[w.id] || []).map(f => \`\${f.mediaType}-\${f.tmdbId}\`));
       grid.innerHTML = "";
-
-      currentCatalogItems.forEach(item => {
-        const type = item.media_type || (item.first_air_date ? "tv" : "movie");
-        const title = item.title || item.name || "Untitled";
-        const year = (item.release_date || item.first_air_date || "").slice(0, 4);
-        const rating = item.vote_average ? item.vote_average.toFixed(1) : "NR";
-        const poster = item.poster_path ? TMDB_IMG + item.poster_path : "";
-        const key = \`\${type}-\${item.id}\`;
-        const isFav = favIds.has(key);
-
+      catalog.forEach(item => {
+        const key = \`\${item.mediaType}-\${item.tmdbId}\`;
+        const isFav = favSet.has(key);
         const card = document.createElement("div");
         card.className = "card";
         card.innerHTML = \`
-          <div class="poster-wrap">
-            \${poster ? \`<img src="\${poster}" loading="lazy" alt="\${escapeHtml(title)}">\` : ""}
-            <button class="fav-btn \${isFav ? "is-fav" : ""}" data-fav="\${key}">\${isFav ? "★" : "☆"}</button>
+          <div class="poster">
+            \${item.poster ? \`<img src="\${item.poster}" loading="lazy">\` : ""}
+            <button class="star-btn \${isFav ? "on" : ""}">\${isFav ? "★" : "☆"}</button>
           </div>
-          <div class="card-body">
-            <div class="meta-row">
-              <span class="badge">\${type.toUpperCase()}</span>
-              <span>\${year}</span>
-              <span>★ \${rating}</span>
-            </div>
-            <div class="card-title">\${escapeHtml(title)}</div>
-            <div class="card-actions">
-              <button class="btn btn-sm btn-accent" data-open="\${key}">\${type === "tv" ? "Seasons" : "Host & Play"}</button>
-            </div>
+          <div class="card-b">
+            <div class="meta">\${item.mediaType.toUpperCase()} · \${item.year} · ★ \${item.rating}</div>
+            <div class="title">\${item.title}</div>
+            <button class="btn btn-sm btn-accent" style="margin-top:auto;">\${item.mediaType === "series" ? "Seasons" : "Host & Play"}</button>
           </div>
         \`;
-
-        card.querySelector("[data-fav]").onclick = () => toggleFavorite({ id: item.id, type, title, year, poster, rating });
-        card.querySelector("[data-open]").onclick = () => {
-          if (type === "tv") openSeriesDrawer(item.id, title, poster);
-          else resolveAndPlayOrCache({ tmdbId: item.id, type: "movie", title, year, poster });
+        card.querySelector(".star-btn").onclick = () => toggleFav(item);
+        card.querySelector(".btn-accent").onclick = () => {
+          if (item.mediaType === "series") openSeasons(item);
+          else resolveAndPlay({ tmdbId: item.tmdbId, mediaType: "movie", title: item.title });
         };
         grid.appendChild(card);
       });
     }
 
-    async function openSeriesDrawer(tvId, title, poster) {
-      const drawer = document.getElementById("seriesDrawer");
+    async function openSeasons(item) {
+      const drawer = document.getElementById("tvDrawer");
       drawer.style.display = "block";
-      drawer.innerHTML = \`<strong>Loading seasons for \${escapeHtml(title)}...</strong>\`;
-      drawer.scrollIntoView({ behavior: "smooth", block: "nearest" });
-
-      const res = await fetch(\`/api/tmdb/details?type=tv&id=\${tvId}&season=1\`);
-      const data = await res.json();
-      const seasons = (data.details.seasons || []).filter(s => s.season_number > 0);
-      activeSeries = {
-        id: tvId,
-        title,
-        poster,
-        imdbId: data.details?.external_ids?.imdb_id || "",
-        seasons
-      };
-      activeSeasonEpisodes = data.episodes || [];
-      renderSeriesDrawer(1);
+      drawer.innerHTML = \`<strong>Loading \${item.title}...</strong>\`;
+      const data = await (await fetch(\`/api/tmdb/tv/\${item.tmdbId}\`)).json();
+      activeTv = { ...item, seasons: data.seasons || [] };
+      loadSeasonEps(activeTv.seasons[0]?.seasonNumber || 1);
     }
 
-    async function selectSeason(seasonNum) {
-      const res = await fetch(\`/api/tmdb/details?type=tv&id=\${activeSeries.id}&season=\${seasonNum}\`);
-      const data = await res.json();
-      activeSeasonEpisodes = data.episodes || [];
-      renderSeriesDrawer(seasonNum);
-    }
-
-    function renderSeriesDrawer(selectedSeason) {
-      const drawer = document.getElementById("seriesDrawer");
-      const seasonButtons = activeSeries.seasons
-        .map(s => \`<button class="cat-pill \${s.season_number === selectedSeason ? "active" : ""}" onclick="selectSeason(\${s.season_number})">S\${String(s.season_number).padStart(2, "0")}</button>\`)
-        .join("");
-
-      const epCards = activeSeasonEpisodes
-        .map(ep => \`
-          <div class="ep-card">
-            <div style="font-weight:800; font-size:0.8rem;">E\${String(ep.episode_number).padStart(2, "0")} · \${escapeHtml(ep.name || "Episode")}</div>
-            <div style="display:flex; gap:5px;">
-              <button class="btn btn-sm btn-accent" onclick="resolveEpisode(\${selectedSeason}, \${ep.episode_number}, '\${escapeHtml(ep.name || "").replace(/'/g, "")}')">Host & Play</button>
-            </div>
-          </div>
-        \`)
-        .join("");
-
+    async function loadSeasonEps(seasonNumber) {
+      const data = await (await fetch(\`/api/tmdb/tv/\${activeTv.tmdbId}/season/\${seasonNumber}\`)).json();
+      const drawer = document.getElementById("tvDrawer");
+      const sBtns = activeTv.seasons.map(s =>
+        \`<button class="pill \${s.seasonNumber === seasonNumber ? "active" : ""}" onclick="loadSeasonEps(\${s.seasonNumber})">S\${s.seasonNumber}</button>\`
+      ).join("");
+      const eBtns = (data.episodes || []).map(ep =>
+        \`<button class="btn btn-sm" onclick="resolveAndPlay({ tmdbId: '\${activeTv.tmdbId}', mediaType: 'series', season: \${seasonNumber}, episode: \${ep.episodeNumber}, title: '\${activeTv.title.replace(/'/g, "")}' })">E\${ep.episodeNumber}: \${ep.name}</button>\`
+      ).join("");
       drawer.innerHTML = \`
-        <div class="section-head">
-          <h3 class="section-title">\${escapeHtml(activeSeries.title)} — Seasons & Episodes</h3>
-          <button class="btn btn-sm" onclick="document.getElementById('seriesDrawer').style.display='none'">Close [x]</button>
-        </div>
-        <div class="season-pills">\${seasonButtons}</div>
-        <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:6px;">
-          <button class="btn btn-sm" onclick="batchHostSeason(\${selectedSeason})">Host Full Season S\${String(selectedSeason).padStart(2, "0")}</button>
-        </div>
-        <div class="ep-grid">\${epCards}</div>
+        <div class="row-top"><strong>\${activeTv.title}</strong><button class="btn btn-sm" onclick="document.getElementById('tvDrawer').style.display='none'">Close</button></div>
+        <div class="strip" style="margin-bottom:8px;">\${sBtns}</div>
+        <div style="display:flex; flex-wrap:wrap; gap:6px;">\${eBtns}</div>
       \`;
     }
+    window.loadSeasonEps = loadSeasonEps;
 
-    window.selectSeason = selectSeason;
-    window.resolveEpisode = (season, episode, epName) => {
-      resolveAndPlayOrCache({
-        tmdbId: activeSeries.id,
-        imdbId: activeSeries.imdbId,
-        type: "tv",
-        title: activeSeries.title,
-        episodeTitle: \`S\${String(season).padStart(2, "0")}E\${String(episode).padStart(2, "0")} · \${epName}\`,
-        season,
-        episode,
-        poster: activeSeries.poster
+    async function resolveAndPlay(payload) {
+      const w = getWorld();
+      const res = await fetch("/api/engine/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...payload, cookieId: w.id })
       });
-    };
-
-    window.batchHostSeason = async (season) => {
-      showToast(\`Hosting \${activeSeasonEpisodes.length} episodes in \${getActiveWorld().name}...\`);
-      for (const ep of activeSeasonEpisodes) {
-        await resolveAndPlayOrCache({
-          tmdbId: activeSeries.id,
-          imdbId: activeSeries.imdbId,
-          type: "tv",
-          title: activeSeries.title,
-          episodeTitle: \`S\${String(season).padStart(2, "0")}E\${String(ep.episode_number).padStart(2, "0")} · \${ep.name}\`,
-          season,
-          episode: ep.episode_number,
-          poster: activeSeries.poster,
-          silent: true
-        });
-        await new Promise(r => setTimeout(r, 4000));
-      }
-      showToast("Season hosted in Cached!");
-    };
-
-    // =========================================================================
-    // STREAM ENGINE RESOLVER & IN-APP PLAYER (ORG, 4K, 1080p, 720p, 360p + SUBS)
-    // =========================================================================
-    async function resolveAndPlayOrCache(meta) {
-      const world = getActiveWorld();
-      if (!world.cookie) {
-        showToast("Set a FebBox UI cookie in + Worlds first");
-        document.getElementById("worldsModal").classList.add("open");
+      const data = await res.json();
+      if (!data.record?.links?.length) {
+        alert(data.error || "No streams returned. Check your Cookie World UI token.");
         return;
       }
 
-      if (!meta.silent) showToast(\`Resolving streams in \${world.name}...\`);
+      const extRes = await (await fetch(\`/api/tmdb/external?type=\${payload.mediaType}&tmdbId=\${payload.tmdbId}\`)).json();
+      const subRes = await (await fetch(\`/api/subtitles?imdbId=\${extRes.imdbId || ""}&season=\${payload.season || ""}&episode=\${payload.episode || ""}\`)).json();
 
-      // Ensure IMDb ID is present for OpenSubtitles v3
-      let imdbId = meta.imdbId || "";
-      if (!imdbId) {
-        const dRes = await fetch(\`/api/tmdb/details?type=\${meta.type}&id=\${meta.tmdbId}\`);
-        const dJson = await dRes.json();
-        imdbId = dJson.details?.external_ids?.imdb_id || "";
-      }
+      const st = await (await fetch("/api/state")).json();
+      state = st;
+      applyTheme();
+      renderCached();
 
-      const [streamRes, subRes] = await Promise.all([
-        fetch("/api/resolve", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ...meta, imdbId, cookie: world.cookie })
-        }).then(r => r.json()),
-        fetch(\`/api/subtitles?imdbId=\${imdbId}&season=\${meta.season || ""}&episode=\${meta.episode || ""}\`).then(r => r.json())
-      ]);
-
-      const hostedEntry = {
-        id: \`\${meta.type}-\${meta.tmdbId}-\${meta.season || 0}-\${meta.episode || 0}\`,
-        title: meta.episodeTitle ? \`\${meta.title} — \${meta.episodeTitle}\` : meta.title,
-        poster: meta.poster || "",
-        type: meta.type,
-        tiers: streamRes.tiers || {},
-        availableOrder: streamRes.availableOrder || [],
-        subtitles: [...(streamRes.febboxSubtitles || []), ...(subRes.subtitles || [])],
-        hostedAt: Date.now()
-      };
-
-      // Save to active world's hosted cache
-      world.cached = [hostedEntry, ...(world.cached || []).filter(c => c.id !== hostedEntry.id)];
-      applyWorldTheme(world);
-      renderCachedGrid();
-      persistState();
-
-      if (streamRes.warning && !hostedEntry.availableOrder.length) {
-        showToast(streamRes.warning);
-        return;
-      }
-
-      if (!meta.silent) {
-        launchPlayerSession(hostedEntry);
-      }
+      playRecord({ ...data.record, subtitles: subRes.subtitles || [] });
     }
 
-    async function launchPlayerSession(entry, preferredTier = null) {
-      currentPlayerSession = entry;
+    async function playRecord(rec, idx = 0) {
+      currentSession = rec;
       switchTab("player");
+      document.getElementById("playerTitle").textContent = rec.label;
+      document.getElementById("playerMeta").textContent = \`World: \${rec.cookieName}\`;
 
-      document.getElementById("nowPlayingTitle").textContent = entry.title;
-      const tierToPlay = preferredTier || entry.availableOrder[0];
-      const streamObj = entry.tiers[tierToPlay];
-
-      // Render Quality Switcher Pills (ORG, 4K, 1080p, 720p, 360p)
-      const qBox = document.getElementById("qualityButtons");
-      qBox.innerHTML = "";
-      ["ORG", "4K", "1080p", "720p", "360p"].forEach(tierName => {
-        const info = entry.tiers[tierName];
-        if (!info) return;
-        const btn = document.createElement("button");
-        btn.className = "q-pill" + (tierName === tierToPlay ? " active" : "");
-        btn.textContent = info.size ? \`\${tierName} (\${info.size})\` : tierName;
-        btn.onclick = () => switchStreamQuality(tierName);
-        qBox.appendChild(btn);
+      const qBar = document.getElementById("qualityBar");
+      qBar.innerHTML = "<strong style='font-size:0.74rem;'>Quality:</strong>";
+      (rec.links || []).forEach((l, i) => {
+        const b = document.createElement("button");
+        b.className = "q-btn" + (i === idx ? " active" : "");
+        b.textContent = \`\${l.quality} (\${l.size})\`;
+        b.onclick = () => playRecord(rec, i);
+        qBar.appendChild(b);
       });
 
-      // Populate Unified Subtitles (FebBox + OpenSubtitles v3)
-      const subSel = document.getElementById("subtitleSelect");
-      subSel.innerHTML = \`<option value="">Off</option>\`;
-      (entry.subtitles || []).forEach((s, idx) => {
+      const subSel = document.getElementById("subSelect");
+      subSel.innerHTML = '<option value="">Off</option>';
+      (rec.subtitles || []).forEach(s => {
         const opt = document.createElement("option");
         opt.value = s.url;
         opt.textContent = s.label;
         subSel.appendChild(opt);
       });
 
-      if (!streamObj) {
-        document.getElementById("nowPlayingMeta").textContent = "No playable tiers returned.";
-        return;
-      }
+      const chosen = rec.links[idx];
+      if (!chosen) return;
+      document.getElementById("extPlayerBtn").href = chosen.url;
 
-      document.getElementById("nowPlayingMeta").textContent = \`\${tierToPlay} · \${streamObj.container} · \${getActiveWorld().name}\`;
-      document.getElementById("externalPlayLink").href = buildExternalPlayerUrl(streamObj.url);
-
-      await loadVideoUrlIntoEngine(streamObj.url, 0);
-    }
-
-    async function switchStreamQuality(tierName) {
-      if (!currentPlayerSession || !currentPlayerSession.tiers[tierName]) return;
-      const video = document.getElementById("videoEl");
-      const resumeAt = video.currentTime || 0;
-      const streamObj = currentPlayerSession.tiers[tierName];
-
-      document.querySelectorAll(".q-pill").forEach(el => {
-        el.classList.toggle("active", el.textContent.startsWith(tierName));
-      });
-      document.getElementById("nowPlayingMeta").textContent = \`\${tierName} · \${streamObj.container} · \${getActiveWorld().name}\`;
-      document.getElementById("externalPlayLink").href = buildExternalPlayerUrl(streamObj.url);
-
-      await loadVideoUrlIntoEngine(streamObj.url, resumeAt);
-      showToast(\`Switched to \${tierName}\`);
-    }
-
-    async function loadVideoUrlIntoEngine(url, seekTime = 0) {
-      const video = document.getElementById("videoEl");
-      if (shakaInstance) {
-        await shakaInstance.destroy();
-        shakaInstance = null;
-      }
-
+      const video = document.getElementById("video");
+      if (shakaPlayer) { await shakaPlayer.destroy(); shakaPlayer = null; }
       if (window.shaka && shaka.Player.isBrowserSupported()) {
-        shaka.polyfill.installAll();
-        shakaInstance = new shaka.Player();
-        await shakaInstance.attach(video);
-        try {
-          await shakaInstance.load(url);
-          if (seekTime > 0) video.currentTime = seekTime;
-          video.play().catch(() => {});
-          return;
-        } catch (_) {
-          // Fallback to native HTML5 video element if Shaka MSE rejects raw container
-        }
+        shakaPlayer = new shaka.Player();
+        await shakaPlayer.attach(video);
+        try { await shakaPlayer.load(chosen.url); video.play().catch(() => {}); return; } catch {}
       }
-
-      video.src = url;
-      video.onloadedmetadata = () => {
-        if (seekTime > 0) video.currentTime = seekTime;
-        video.play().catch(() => {});
-      };
+      video.src = chosen.url;
+      video.play().catch(() => {});
     }
 
-    function buildExternalPlayerUrl(streamUrl) {
-      const ua = navigator.userAgent || "";
-      if (/Android/i.test(ua)) {
-        return \`intent:\${streamUrl}#Intent;type=video/*;end\`;
-      }
-      if (/iPhone|iPad|iPod/i.test(ua)) {
-        return \`vlc-x-callback://x-callback-url/stream?url=\${encodeURIComponent(streamUrl)}\`;
-      }
-      return streamUrl;
-    }
-
-    // Subtitle Selection & Timing Offset
-    document.getElementById("subtitleSelect").onchange = async (e) => {
-      const video = document.getElementById("videoEl");
+    document.getElementById("subSelect").onchange = (e) => {
+      const video = document.getElementById("video");
       video.querySelectorAll("track").forEach(t => t.remove());
-      const rawUrl = e.target.value;
-      if (!rawUrl) return;
-
-      const track = document.createElement("track");
-      track.kind = "subtitles";
-      track.label = "Selected";
-      track.srclang = "en";
-      track.default = true;
-      track.src = \`/api/sub-vtt?url=\${encodeURIComponent(rawUrl)}\`;
-      video.appendChild(track);
-      if (video.textTracks[0]) video.textTracks[0].mode = "showing";
+      if (!e.target.value) return;
+      const tr = document.createElement("track");
+      tr.kind = "subtitles"; tr.label = "Sub"; tr.default = true;
+      tr.src = \`/api/sub-vtt?url=\${encodeURIComponent(e.target.value)}\`;
+      video.appendChild(tr);
     };
 
-    function shiftSubtitleCues(delta) {
-      subOffsetSeconds = +(subOffsetSeconds + delta).toFixed(1);
-      document.getElementById("subOffsetLabel").textContent = \`\${subOffsetSeconds}s\`;
-      const track = document.getElementById("videoEl").textTracks[0];
-      if (!track || !track.cues) return;
-      for (let i = 0; i < track.cues.length; i++) {
-        track.cues[i].startTime = Math.max(0, track.cues[i].startTime + delta);
-        track.cues[i].endTime = Math.max(0, track.cues[i].endTime + delta);
-      }
-    }
-    document.getElementById("subDelayMinus").onclick = () => shiftSubtitleCues(-0.5);
-    document.getElementById("subDelayPlus").onclick = () => shiftSubtitleCues(0.5);
-
-    // Custom Video Controls Wiring
-    const videoEl = document.getElementById("videoEl");
-    const scrubBar = document.getElementById("scrubBar");
-    document.getElementById("playPauseBtn").onclick = () => videoEl.paused ? videoEl.play() : videoEl.pause();
-    document.getElementById("seekBackBtn").onclick = () => { videoEl.currentTime = Math.max(0, videoEl.currentTime - 10); };
-    document.getElementById("seekFwdBtn").onclick = () => { videoEl.currentTime += 10; };
-    document.getElementById("fullscreenBtn").onclick = () => videoEl.requestFullscreen?.();
-    videoEl.ontimeupdate = () => {
-      if (!videoEl.duration) return;
-      scrubBar.value = (videoEl.currentTime / videoEl.duration) * 100;
-      document.getElementById("timeCur").textContent = formatTime(videoEl.currentTime);
-      document.getElementById("timeDur").textContent = formatTime(videoEl.duration);
-    };
-    scrubBar.oninput = () => {
-      if (videoEl.duration) videoEl.currentTime = (scrubBar.value / 100) * videoEl.duration;
-    };
-
-    function formatTime(sec) {
-      const m = Math.floor(sec / 60);
-      const s = Math.floor(sec % 60);
-      return \`\${String(m).padStart(2, "0")}:\${String(s).padStart(2, "0")}\`;
-    }
-
-    // =========================================================================
-    // PER-WORLD FAVORITES (ACTIVE WORLD FIRST + CROSS-WORLD INSPECTOR)
-    // =========================================================================
-    function toggleFavorite(item) {
-      const world = getActiveWorld();
-      world.favorites = world.favorites || [];
-      const exists = world.favorites.some(f => f.id === item.id && f.type === item.type);
-      if (exists) {
-        world.favorites = world.favorites.filter(f => !(f.id === item.id && f.type === item.type));
-        showToast(\`Removed from \${world.name} Favorites\`);
-      } else {
-        world.favorites.unshift(item);
-        showToast(\`Saved to \${world.name} Favorites\`);
-      }
-      applyWorldTheme(world);
-      renderCatalogGrid();
-      persistState();
-    }
-
-    document.getElementById("openFavoritesBtn").onclick = () => {
-      inspectedFavWorldId = appState.activeWorldId;
-      renderFavoritesModal();
-      document.getElementById("favoritesModal").classList.add("open");
-    };
-    document.getElementById("closeFavoritesModalBtn").onclick = () => {
-      document.getElementById("favoritesModal").classList.remove("open");
-    };
-
-    function renderFavoritesModal() {
-      const tabs = document.getElementById("favWorldTabs");
-      const grid = document.getElementById("favModalGrid");
-      tabs.innerHTML = "";
-
-      appState.worlds.forEach(w => {
-        const btn = document.createElement("button");
-        btn.className = "world-pill" + (w.id === inspectedFavWorldId ? " active" : "");
-        btn.style.background = w.id === inspectedFavWorldId ? w.color : "";
-        btn.innerHTML = \`<span class="world-swatch" style="background:\${w.color}"></span><span>\${escapeHtml(w.name)} (\${(w.favorites || []).length})</span>\`;
-        btn.onclick = () => {
-          inspectedFavWorldId = w.id;
-          renderFavoritesModal();
-        };
-        tabs.appendChild(btn);
-      });
-
-      const targetWorld = appState.worlds.find(w => w.id === inspectedFavWorldId) || getActiveWorld();
-      const isCurrentActiveWorld = targetWorld.id === appState.activeWorldId;
-      const favs = targetWorld.favorites || [];
-      grid.innerHTML = favs.length ? "" : \`<p style="font-size:0.8rem;">No favorites saved in \${escapeHtml(targetWorld.name)} yet.</p>\`;
-
-      favs.forEach(item => {
-        const card = document.createElement("div");
-        card.className = "card";
-        card.innerHTML = \`
-          <div class="poster-wrap">
-            \${item.poster ? \`<img src="\${item.poster}" alt="\${escapeHtml(item.title)}">\` : ""}
-          </div>
-          <div class="card-body">
-            <div class="meta-row"><span class="badge">\${item.type.toUpperCase()}</span><span>\${item.year || ""}</span></div>
-            <div class="card-title">\${escapeHtml(item.title)}</div>
-            <div class="card-actions">
-              \${
-                isCurrentActiveWorld
-                  ? \`<button class="btn btn-sm btn-accent" data-play-fav>Play in \${escapeHtml(targetWorld.name)}</button>\`
-                  : \`<button class="btn btn-sm" style="background:\${targetWorld.color}; color:#121215;" data-switch-play>Switch to \${escapeHtml(targetWorld.name)} to Play</button>\`
-              }
-            </div>
-          </div>
-        \`;
-
-        if (isCurrentActiveWorld) {
-          card.querySelector("[data-play-fav]").onclick = () => {
-            document.getElementById("favoritesModal").classList.remove("open");
-            if (item.type === "tv") openSeriesDrawer(item.id, item.title, item.poster);
-            else resolveAndPlayOrCache({ tmdbId: item.id, type: "movie", title: item.title, year: item.year, poster: item.poster });
-          };
-        } else {
-          card.querySelector("[data-switch-play]").onclick = () => {
-            switchWorld(targetWorld.id);
-            renderFavoritesModal();
-          };
-        }
-        grid.appendChild(card);
-      });
-    }
-
-    // =========================================================================
-    // CACHED / HOSTED TAB FOR ACTIVE COOKIE WORLD
-    // =========================================================================
-    function renderCachedGrid() {
-      const world = getActiveWorld();
+    function renderCached() {
       const grid = document.getElementById("cachedGrid");
-      const list = world.cached || [];
-      grid.innerHTML = list.length ? "" : \`<p style="font-size:0.84rem;">No hosted links in \${escapeHtml(world.name)} yet.</p>\`;
-
-      list.forEach(entry => {
+      grid.innerHTML = "";
+      (state.cached || []).forEach(rec => {
         const card = document.createElement("div");
         card.className = "card";
         card.innerHTML = \`
-          <div class="poster-wrap">
-            \${entry.poster ? \`<img src="\${entry.poster}">\` : ""}
-          </div>
-          <div class="card-body">
-            <div class="meta-row">
-              <span class="badge">\${(entry.availableOrder || []).join(" · ") || "HOSTED"}</span>
-            </div>
-            <div class="card-title">\${escapeHtml(entry.title)}</div>
-            <div class="card-actions">
-              <button class="btn btn-sm btn-accent" data-play>Play</button>
-              <button class="btn btn-sm" data-del>Del</button>
-            </div>
+          <div class="card-b">
+            <div class="meta">\${(rec.links || []).map(l => l.quality).join(" · ")}</div>
+            <div class="title">\${rec.label}</div>
+            <button class="btn btn-sm btn-accent">Play</button>
           </div>
         \`;
-        card.querySelector("[data-play]").onclick = () => launchPlayerSession(entry);
-        card.querySelector("[data-del]").onclick = () => {
-          world.cached = world.cached.filter(c => c.id !== entry.id);
-          applyWorldTheme(world);
-          renderCachedGrid();
-          persistState();
+        card.querySelector(".btn-accent").onclick = () => playRecord(rec, 0);
+        grid.appendChild(card);
+      });
+    }
+
+    async function toggleFav(item) {
+      const w = getWorld();
+      const res = await fetch("/api/favorites/toggle", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ item, scope: "vault", cookieId: w.id })
+      });
+      const data = await res.json();
+      state.vaultFavorites = data.vaultFavorites;
+      applyTheme();
+      renderCatalog();
+    }
+
+    document.getElementById("openFavsBtn").onclick = () => {
+      inspectedFavWorld = state.activeCookieId;
+      renderFavModal();
+      document.getElementById("favsModal").classList.add("open");
+    };
+
+    function renderFavModal() {
+      const tabs = document.getElementById("favWorldTabs");
+      const grid = document.getElementById("favGrid");
+      tabs.innerHTML = "";
+      state.cookies.forEach(w => {
+        const b = document.createElement("button");
+        b.className = "pill" + (w.id === inspectedFavWorld ? " active" : "");
+        b.innerHTML = \`<span class="dot" style="background:\${w.color}"></span><span>\${w.name}</span>\`;
+        b.onclick = () => { inspectedFavWorld = w.id; renderFavModal(); };
+        tabs.appendChild(b);
+      });
+
+      const targetW = state.cookies.find(c => c.id === inspectedFavWorld) || getWorld();
+      const isCurrent = targetW.id === state.activeCookieId;
+      const list = state.vaultFavorites?.[targetW.id] || [];
+      grid.innerHTML = list.length ? "" : "<p class='meta'>No favorites in this Cookie World.</p>";
+
+      list.forEach(item => {
+        const card = document.createElement("div");
+        card.className = "card";
+        card.innerHTML = \`
+          <div class="poster">\${item.poster ? \`<img src="\${item.poster}">\` : ""}</div>
+          <div class="card-b">
+            <div class="title">\${item.title}</div>
+            <button class="btn btn-sm \${isCurrent ? "btn-accent" : ""}">\${isCurrent ? "Play" : "Switch to " + targetW.name + " to Play"}</button>
+          </div>
+        \`;
+        card.querySelector("button").onclick = async () => {
+          if (!isCurrent) {
+            await switchWorld(targetW.id);
+            renderFavModal();
+          } else {
+            closeModal("favsModal");
+            if (item.mediaType === "series") openSeasons(item);
+            else resolveAndPlay({ tmdbId: item.tmdbId, mediaType: "movie", title: item.title });
+          }
         };
         grid.appendChild(card);
       });
     }
 
-    document.getElementById("clearWorldCacheBtn").onclick = () => {
-      const world = getActiveWorld();
-      world.cached = [];
-      applyWorldTheme(world);
-      renderCachedGrid();
-      persistState();
-    };
-
-    // =========================================================================
-    // COOKIE WORLDS MODAL (CREATE, COLOR PICKER, DELETE)
-    // =========================================================================
-    document.getElementById("openWorldsModalBtn").onclick = () => {
-      renderWorldsModalList();
+    document.getElementById("openWorldsBtn").onclick = () => {
+      renderWorldsList();
       document.getElementById("worldsModal").classList.add("open");
     };
-    document.getElementById("closeWorldsModalBtn").onclick = () => {
-      document.getElementById("worldsModal").classList.remove("open");
+
+    document.getElementById("saveWorldBtn").onclick = async () => {
+      const name = document.getElementById("wName").value.trim();
+      const color = document.getElementById("wColor").value;
+      const uiCookie = document.getElementById("wCookie").value.trim();
+      if (!name) return;
+      const next = [...state.cookies, { id: "w-" + Date.now(), name, color, formatter: "pawplay", uiCookie, enabled: true }];
+      await fetch("/api/cookies", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cookies: next })
+      });
+      state.cookies = next;
+      state.activeCookieId = next[next.length - 1].id;
+      await switchWorld(state.activeCookieId);
+      closeModal("worldsModal");
     };
 
-    document.getElementById("addWorldBtn").onclick = () => {
-      const name = document.getElementById("newWorldName").value.trim();
-      const color = document.getElementById("newWorldColor").value;
-      const cookie = document.getElementById("newWorldCookie").value.trim();
-      if (!name) return showToast("Enter a Cookie World name");
-
-      const newWorld = {
-        id: "world-" + Date.now(),
-        name,
-        color,
-        cookie,
-        quota: null,
-        favorites: [],
-        cached: []
-      };
-      appState.worlds.push(newWorld);
-      appState.activeWorldId = newWorld.id;
-      document.getElementById("newWorldName").value = "";
-      document.getElementById("newWorldCookie").value = "";
-
-      applyWorldTheme(newWorld);
-      renderWorldStrip();
-      renderWorldsModalList();
-      persistState();
-      if (cookie) checkActiveWorldQuota();
-    };
-
-    function renderWorldsModalList() {
+    function renderWorldsList() {
       const box = document.getElementById("worldsList");
-      box.innerHTML = "";
-      appState.worlds.forEach(w => {
-        const div = document.createElement("div");
-        div.className = "world-card-item";
-        div.innerHTML = \`
-          <div style="display:flex; justify-content:space-between; align-items:center;">
-            <div style="display:flex; align-items:center; gap:8px;">
-              <span class="world-swatch" style="background:\${w.color}; width:14px; height:14px;"></span>
-              <strong>\${escapeHtml(w.name)}</strong>
-              \${w.id === appState.activeWorldId ? '<span class="badge">ACTIVE</span>' : ""}
-            </div>
-            <div style="display:flex; gap:5px;">
-              <button class="btn btn-sm" data-use>Switch</button>
-              \${appState.worlds.length > 1 ? '<button class="btn btn-sm" data-remove>Delete</button>' : ""}
-            </div>
-          </div>
-          <div class="meta-row">Cookie: \${w.cookie ? w.cookie.slice(0, 18) + "..." : "Not set"} · Favs: \${(w.favorites || []).length} · Cached: \${(w.cached || []).length}</div>
-        \`;
-        div.querySelector("[data-use]").onclick = () => {
-          switchWorld(w.id);
-          renderWorldsModalList();
-        };
-        const delBtn = div.querySelector("[data-remove]");
-        if (delBtn) {
-          delBtn.onclick = () => {
-            appState.worlds = appState.worlds.filter(item => item.id !== w.id);
-            if (appState.activeWorldId === w.id) appState.activeWorldId = appState.worlds[0].id;
-            applyWorldTheme(getActiveWorld());
-            renderWorldStrip();
-            renderWorldsModalList();
-            persistState();
-          };
-        }
-        box.appendChild(div);
-      });
+      box.innerHTML = state.cookies.map(w => \`
+        <div class="drawer" style="margin-bottom:8px; padding:8px; display:flex; justify-content:space-between; align-items:center;">
+          <span><strong>\${w.name}</strong> <span class="meta">(\${w.uiCookie ? "Cookie set" : "Empty"})</span></span>
+          <button class="btn btn-sm" onclick="switchWorld('\${w.id}'); closeModal('worldsModal');">Use</button>
+        </div>
+      \`).join("");
     }
 
-    // =========================================================================
-    // NAVIGATION, CATEGORY CHIPS & THEME TOGGLE
-    // =========================================================================
-    function switchTab(tabName) {
-      document.getElementById("viewDiscover").style.display = tabName === "discover" ? "block" : "none";
-      document.getElementById("viewPlayer").style.display = tabName === "player" ? "block" : "none";
-      document.getElementById("viewCached").style.display = tabName === "cached" ? "block" : "none";
-      document.querySelectorAll(".nav-item").forEach(btn => {
-        btn.classList.toggle("active", btn.dataset.tab === tabName);
-      });
+    function switchTab(t) {
+      document.getElementById("tabDiscover").style.display = t === "discover" ? "block" : "none";
+      document.getElementById("tabPlayer").style.display = t === "player" ? "block" : "none";
+      document.getElementById("tabCached").style.display = t === "cached" ? "block" : "none";
+      document.querySelectorAll(".nav-b").forEach(b => b.classList.toggle("active", b.dataset.tab === t));
     }
-    document.querySelectorAll(".nav-item").forEach(btn => {
-      btn.onclick = () => switchTab(btn.dataset.tab);
-    });
-
-    document.querySelectorAll("#catPills .cat-pill").forEach(pill => {
-      pill.onclick = () => {
-        document.querySelectorAll("#catPills .cat-pill").forEach(p => p.classList.remove("active"));
-        pill.classList.add("active");
-        loadCatalog(pill.dataset.endpoint, pill.textContent);
+    document.querySelectorAll(".nav-b").forEach(b => (b.onclick = () => switchTab(b.dataset.tab)));
+    document.querySelectorAll("#catStrip .pill").forEach(p => {
+      p.onclick = () => {
+        document.querySelectorAll("#catStrip .pill").forEach(x => x.classList.remove("active"));
+        p.classList.add("active");
+        loadCatalog(p.dataset.ep, p.textContent);
       };
     });
-
     document.getElementById("searchBtn").onclick = () => {
       const q = document.getElementById("searchInput").value.trim();
-      if (q) loadCatalog("/search/multi", \`Results for "\${q}"\`, q);
+      if (q) loadCatalog("/search/multi", "Search: " + q, q);
     };
-    document.getElementById("searchInput").onkeydown = (e) => {
-      if (e.key === "Enter") document.getElementById("searchBtn").click();
-    };
-
-    document.getElementById("themeToggleBtn").onclick = () => {
-      const cur = document.documentElement.getAttribute("data-theme");
-      const next = cur === "dark" ? "light" : "dark";
+    document.getElementById("themeBtn").onclick = () => {
+      const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
       document.documentElement.setAttribute("data-theme", next);
-      localStorage.setItem("febcinebox_theme", next);
-      document.getElementById("themeToggleBtn").textContent = next === "dark" ? "Light" : "Dark";
+      localStorage.setItem("fcb_theme", next);
+      document.getElementById("themeBtn").textContent = next === "dark" ? "Light" : "Dark";
     };
 
-    function escapeHtml(str) {
-      return String(str || "")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
-    }
-
-    initState();
+    boot();
   </script>
 </body>
 </html>`;
