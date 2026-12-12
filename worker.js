@@ -1,7 +1,10 @@
 /**
  * FebCineBox — Standalone ShowBox/FebBox Host & Player Web App
- * Full single-file Cloudflare Worker with TMDB + IMDb resolution,
- * horizontal season strip, episode thumbnails, and Bruddle Light/Dark UI.
+ * Includes:
+ * 1. Dual TMDB + IMDb resolution + FebBox share extraction + optional STREAM_ADDON_URL fallback
+ * 2. Stremio/Nuvio compatible /manifest.json and /stream/:type/:id.json endpoints
+ * 3. Top-left FebCineBox brand button that resets to the active vault's home view
+ * 4. Horizontal season strip, episode thumbnails, OS v3 subtitles, and Shaka/HTML5 player
  */
 
 const TMDB_API_KEY = "307b7b8ef035c6aa336900aef4e203bd";
@@ -238,6 +241,45 @@ async function extractFebBoxShare(showboxId, mediaType, seasonNum, episodeNum, u
   return streams;
 }
 
+// Add-on stream fetcher fallback (queries an external Stremio/Nuvio-style /stream/:type/:id.json add-on if configured)
+async function fetchFromAddonFallback(addonBaseUrl, tmdbId, imdbId, mediaType, seasonNum, episodeNum) {
+  if (!addonBaseUrl) return [];
+  const cleanBase = String(addonBaseUrl).replace(/\/+$/, "").replace(/\/manifest\.json$/i, "");
+  const stremioType = mediaType === "tv" ? "series" : "movie";
+  const ids = [imdbId, tmdbId ? `tmdb:${tmdbId}` : ""].filter(Boolean);
+  const out = [];
+
+  for (const baseId of ids) {
+    const streamId =
+      stremioType === "series" && seasonNum && episodeNum
+        ? `${baseId}:${seasonNum}:${episodeNum}`
+        : baseId;
+    const endpoint = `${cleanBase}/stream/${stremioType}/${encodeURIComponent(streamId)}.json`;
+    try {
+      const res = await fetch(endpoint, { headers: WORKING_HEADERS });
+      if (!res.ok) continue;
+      const json = await res.json().catch(() => null);
+      const list = Array.isArray(json?.streams) ? json.streams : [];
+      for (const s of list) {
+        if (!s?.url) continue;
+        const combined = `${s.name || ""} ${s.title || ""}`;
+        const q = getQualityFromName(combined);
+        const szMatch = combined.match(/(\d+(?:\.\d+)?\s*(?:GB|MB))/i);
+        out.push({
+          name: s.name || `Add-on [${q}]`,
+          title: s.title || "Add-on Stream",
+          url: s.url,
+          quality: q,
+          size: szMatch ? szMatch[1] : "Unknown",
+        });
+      }
+      if (out.length > 0) break;
+    } catch {}
+  }
+
+  return out;
+}
+
 async function getShowboxStreams(tmdbId, mediaType, seasonNum, episodeNum, rawUiCookie, env) {
   const uiToken = resolveUiToken(rawUiCookie);
   if (!uiToken) {
@@ -313,6 +355,19 @@ async function getShowboxStreams(tmdbId, mediaType, seasonNum, episodeNum, rawUi
     const direct = await extractFebBoxShare(mid, mediaType, seasonNum, episodeNum, uiToken);
     if (direct.length) streams = streams.concat(direct);
     else diagnostics.push(`mid=${mid} share empty`);
+  }
+
+  // Fallback to add-on stream resolver if direct/proxy returned nothing
+  if (streams.length === 0 && env?.STREAM_ADDON_URL) {
+    const addonStreams = await fetchFromAddonFallback(
+      env.STREAM_ADDON_URL,
+      tmdbId,
+      imdbId,
+      mediaType,
+      seasonNum,
+      episodeNum
+    );
+    if (addonStreams.length > 0) streams = streams.concat(addonStreams);
   }
 
   const seenUrls = new Set();
@@ -495,7 +550,7 @@ async function proxySubtitleAsVtt(subUrl) {
 }
 
 // ============================================================================
-// WORKER ROUTER
+// WORKER ROUTER (INCLUDING ADD-ON MANIFEST & STREAM ENDPOINTS)
 // ============================================================================
 export default {
   async fetch(request, env) {
@@ -507,6 +562,60 @@ export default {
     }
 
     const kv = getKv(env);
+
+    // Optional Stremio/Nuvio Add-on Endpoints backed by active Cookie World
+    if (path === "/manifest.json") {
+      const state = await getAppState(kv);
+      const world = state.cookies.find((c) => c.id === state.activeCookieId) || state.cookies[0];
+      return jsonResponse({
+        id: "org.febcinebox.addon",
+        version: "1.0.0",
+        name: `FebCineBox (${world?.name || "Main World"})`,
+        description: "ShowBox / FebBox stream endpoint for FebCineBox",
+        resources: ["stream"],
+        types: ["movie", "series"],
+        idPrefixes: ["tt", "tmdb"],
+        catalogs: [],
+      });
+    }
+
+    const addonStreamMatch = path.match(/^\/stream\/(movie|series)\/(.+)\.json$/);
+    if (addonStreamMatch) {
+      const stremioType = addonStreamMatch[1];
+      const rawId = decodeURIComponent(addonStreamMatch[2]);
+      const parts = rawId.split(":");
+      const baseId = parts[0];
+      const seasonNum = stremioType === "series" ? Number(parts[1]) || 1 : null;
+      const episodeNum = stremioType === "series" ? Number(parts[2]) || 1 : null;
+
+      let tmdbId = baseId.startsWith("tmdb:") ? baseId.replace("tmdb:", "") : "";
+      if (!tmdbId && baseId.startsWith("tt")) {
+        const findRes = await fetch(
+          `${TMDB_BASE_URL}/find/${encodeURIComponent(baseId)}?api_key=${TMDB_API_KEY}&external_source=imdb_id`
+        ).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+        const hit = stremioType === "series" ? findRes?.tv_results?.[0] : findRes?.movie_results?.[0];
+        if (hit?.id) tmdbId = String(hit.id);
+      }
+
+      const state = await getAppState(kv);
+      const world = state.cookies.find((c) => c.id === state.activeCookieId) || state.cookies[0];
+      const { streams } = await getShowboxStreams(
+        tmdbId,
+        stremioType === "series" ? "tv" : "movie",
+        seasonNum,
+        episodeNum,
+        world?.uiCookie || "",
+        env
+      );
+
+      return jsonResponse({
+        streams: streams.map((s) => ({
+          name: s.name,
+          title: `${s.title} · ${s.size}`,
+          url: s.url,
+        })),
+      });
+    }
 
     if (path === "/api/state" && request.method === "GET") {
       const state = await getAppState(kv);
@@ -750,7 +859,12 @@ function renderFebCineBoxHtml() {
       background: var(--surface); border-bottom: 1.5px solid var(--border); padding: 10px 14px;
     }
     .row-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
-    .brand { display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 1.02rem; }
+    .brand-home-btn {
+      display: inline-flex; align-items: center; gap: 8px; font-weight: 800; font-size: 1.02rem;
+      background: transparent; border: none; color: var(--text); cursor: pointer; padding: 2px 4px;
+      border-radius: 6px;
+    }
+    .brand-home-btn:hover { background: var(--surface-alt); }
     .brand-sq { width: 14px; height: 14px; border-radius: 4px; background: var(--world-color); border: 1.5px solid var(--border); }
 
     .btn {
@@ -871,9 +985,11 @@ function renderFebCineBoxHtml() {
 <body>
   <header class="topbar">
     <div class="row-top">
-      <div class="brand">
-        <span class="brand-sq"></span>
-        <span>FebCineBox</span>
+      <div style="display:flex; align-items:center; gap:6px;">
+        <button class="brand-home-btn" id="brandHomeBtn" title="Return to active vault home">
+          <span class="brand-sq"></span>
+          <span>FebCineBox</span>
+        </button>
         <span class="pill active" id="activeWorldTag" style="padding:2px 8px; font-size:0.7rem;">Main World</span>
       </div>
       <div style="display:flex; gap:6px;">
@@ -1036,6 +1152,16 @@ function renderFebCineBoxHtml() {
       document.getElementById("cachedCount").textContent = (state.cached || []).length;
       document.getElementById("storageBadge").textContent = state.kvConnected ? "Server KV Synced" : "Browser LocalStorage";
     }
+
+    // Top-left FebCineBox button acts as a home & refresh button for the active vault
+    document.getElementById("brandHomeBtn").onclick = () => {
+      switchTab("discover");
+      backToCatalog();
+      document.getElementById("searchInput").value = "";
+      document.querySelectorAll("#catStrip .pill").forEach((p, idx) => p.classList.toggle("active", idx === 0));
+      setBanner(\`Refreshed \${getWorld()?.name || "Main World"} home\`, "loading");
+      loadCatalog("/trending/all/day", "Trending").then(() => setTimeout(() => setBanner(""), 1400));
+    };
 
     async function boot() {
       const savedTheme = localStorage.getItem("fcb_theme") || "light";
@@ -1218,7 +1344,7 @@ function renderFebCineBoxHtml() {
         ? \`\${payload.title} S\${payload.season}E\${payload.episode}\`
         : payload.title;
 
-      setBanner(\`Searching TMDB & IMDb for "\${targetLabel}" in \${w.name}...\`, "loading");
+      setBanner(\`Searching TMDB, IMDb & add-on stream engine for "\${targetLabel}" in \${w.name}...\`, "loading");
 
       try {
         const res = await fetch("/api/engine/resolve", {
