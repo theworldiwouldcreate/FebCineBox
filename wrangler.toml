@@ -1,0 +1,7 @@
+name = "febcinebox"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[[kv_namespaces]]
+binding = "FEBCINEBOX_KV"
+id = "YOUR_KV_NAMESPACE_ID"
