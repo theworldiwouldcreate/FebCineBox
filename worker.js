@@ -2,6 +2,7 @@
  * FebCineBox — Full Single-File Cloudflare Worker
  * Includes:
  * - Exact showbox.js engine + compact ORG < (720p & 1080p) rule
+ * - Manual "Lock" button (locks immediately) + "+" button (Create / Change / No Lock)
  * - Remove button inside World Favorites modal cards
  * - Balanced top-right header layout (world pills moved to top-right on wide screens)
  * - Fixed add-on URL text wrapping inside the Catch setup box
@@ -1323,6 +1324,7 @@ export default {
         vaultFavorites: state.vaultFavorites,
         xtream: state.xtream,
         webLockEnabled: Boolean(getEffectiveWebPassword(state, env)),
+        envLocked: Boolean(env && env.WEB_PASSWORD),
         cached,
         kvConnected: Boolean(kv),
       });
@@ -1826,7 +1828,6 @@ function renderFebCineBoxHtml(serverLockActive = false) {
         <span class="pill active" id="activeWorldTag" style="padding:2px 8px; font-size:0.7rem;">Main World</span>
       </div>
 
-      <!-- Cookie World pills & action buttons placed on the top right -->
       <div class="top-right-group">
         <div class="strip" id="worldStrip"></div>
         <button class="btn btn-sm" id="openFavsBtn">★ Favorites (<span id="favCount">0</span>)</button>
@@ -1919,13 +1920,16 @@ function renderFebCineBoxHtml(serverLockActive = false) {
       <div class="catch-card" style="background:var(--world-soft);">
         <div class="row-top" style="margin-bottom:6px;">
           <strong style="font-size:0.86rem;">Add-on & Xtream TV Links</strong>
-          <div style="display:flex; gap:5px; flex-wrap:wrap;">
+          <div style="display:flex; gap:5px; flex-wrap:wrap; align-items:center;">
             <button class="btn btn-sm btn-accent" id="copyAddonManifestBtn">Copy Add-on Link</button>
             <button class="btn btn-sm" id="copyXtreamServerBtn">Copy Xtream Server</button>
             <button class="btn btn-sm" id="copyXtreamUserBtn">Copy User</button>
             <button class="btn btn-sm" id="copyXtreamPassBtn">Copy Pass</button>
             <button class="btn btn-sm" id="editXtreamToggleBtn">Edit Xtream</button>
-            <button class="btn btn-sm" id="setWebLockBtn">Web Lock</button>
+            <div style="display:inline-flex; gap:3px; align-items:center;">
+              <button class="btn btn-sm" id="manualLockBtn" title="Lock screen now">Lock</button>
+              <button class="btn btn-sm btn-accent" id="addChangeLockBtn" title="Create, change, or remove lock password">+</button>
+            </div>
           </div>
         </div>
         <div class="meta">
@@ -1934,6 +1938,9 @@ function renderFebCineBoxHtml(serverLockActive = false) {
         <div class="meta" style="margin-top:3px;">
           Xtream Server (HTTPS ON): <strong id="xtreamHostLabel"></strong> · Login: <strong>•••••••• / ••••••••</strong>
         </div>
+        <div class="meta" style="margin-top:3px;">
+          Lock Status: <strong id="lockStatusBadge">No Lock</strong>
+        </div>
 
         <div id="xtreamEditForm" style="display:none; margin-top:8px; grid-template-columns:1fr 1fr auto; gap:6px; align-items:center;">
           <input class="input" id="xtreamUserInput" placeholder="Username" style="padding:6px 8px; font-size:0.76rem;" />
@@ -1941,9 +1948,10 @@ function renderFebCineBoxHtml(serverLockActive = false) {
           <button class="btn btn-sm btn-accent" id="saveXtreamBtn">Save</button>
         </div>
 
-        <div id="webLockForm" style="display:none; margin-top:8px; grid-template-columns:1fr auto; gap:6px; align-items:center;">
-          <input class="input" type="password" id="newWebLockInput" placeholder="New web lock password (blank to disable)" style="padding:6px 8px; font-size:0.76rem;" />
+        <div id="webLockForm" style="display:none; margin-top:8px; grid-template-columns:1fr auto auto; gap:6px; align-items:center;">
+          <input class="input" type="password" id="newWebLockInput" placeholder="Create or change lock password" style="padding:6px 8px; font-size:0.76rem;" />
           <button class="btn btn-sm btn-accent" id="saveWebLockBtn">Save Lock</button>
+          <button class="btn btn-sm" id="disableWebLockBtn">No Lock</button>
         </div>
       </div>
 
@@ -2007,13 +2015,14 @@ function renderFebCineBoxHtml(serverLockActive = false) {
   </div>
 
   <script>
-    const SERVER_LOCK_ACTIVE = ${serverLockActive ? "true" : "false"};
+    let isLockEnabled = ${serverLockActive ? "true" : "false"};
     let state = {
       cookies: [],
       activeCookieId: "world",
       vaultFavorites: {},
       cached: [],
       xtream: { username: "febcinebox", password: "123456" },
+      webLockEnabled: ${serverLockActive ? "true" : "false"},
       kvConnected: false
     };
     let catalog = [];
@@ -2030,7 +2039,6 @@ function renderFebCineBoxHtml(serverLockActive = false) {
     const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     const getLockToken = () => sessionStorage.getItem("fcb_lock_pass") || "";
 
-    // Google Cast SDK initialization
     window.__onGCastApiAvailable = function(isAvailable) {
       if (!isAvailable || !window.cast || !window.chrome?.cast) return;
       cast.framework.CastContext.getInstance().setOptions({
@@ -2137,31 +2145,60 @@ function renderFebCineBoxHtml(serverLockActive = false) {
       }
     };
 
-    document.getElementById("setWebLockBtn").onclick = () => {
+    // "+" button toggles Create / Change / No Lock panel
+    document.getElementById("addChangeLockBtn").onclick = () => {
       const f = document.getElementById("webLockForm");
       f.style.display = f.style.display === "grid" ? "none" : "grid";
     };
 
-    document.getElementById("saveWebLockBtn").onclick = async () => {
-      const password = document.getElementById("newWebLockInput").value.trim();
+    // Manual "Lock" button: locks immediately if password is active, otherwise opens "+" setup
+    document.getElementById("manualLockBtn").onclick = async () => {
+      if (!isLockEnabled) {
+        document.getElementById("webLockForm").style.display = "grid";
+        document.getElementById("newWebLockInput").focus();
+        setBanner("Set a lock password first using the form below.", "loading");
+        return;
+      }
+      sessionStorage.removeItem("fcb_lock_pass");
+      document.getElementById("lockPassInput").value = "";
+      document.getElementById("lockErrorMsg").textContent = "";
+      await ensureUnlocked();
+    };
+
+    async function updateLockPassword(password) {
       const res = await fetch("/api/lock/password", {
         method: "PUT",
         headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ password })
       }).then(r => r.json()).catch(() => null);
+
       if (res?.ok) {
+        isLockEnabled = Boolean(res.webLockEnabled);
+        state.webLockEnabled = isLockEnabled;
         if (password) sessionStorage.setItem("fcb_lock_pass", password);
         else sessionStorage.removeItem("fcb_lock_pass");
         document.getElementById("newWebLockInput").value = "";
         document.getElementById("webLockForm").style.display = "none";
-        setBanner(password ? "Web lock password updated." : "Web lock password cleared.", "ok");
+        applyTheme();
+        setBanner(isLockEnabled ? "Lock password saved. Tap Lock anytime to lock." : "No Lock enabled.", "ok");
       } else if (res?.error) {
         setBanner(res.error, "error");
       }
+    }
+
+    document.getElementById("saveWebLockBtn").onclick = () => {
+      const password = document.getElementById("newWebLockInput").value.trim();
+      if (!password) {
+        setBanner("Enter a password or tap No Lock to remove lock.", "error");
+        return;
+      }
+      updateLockPassword(password);
     };
 
+    document.getElementById("disableWebLockBtn").onclick = () => updateLockPassword("");
+
     async function ensureUnlocked() {
-      if (!SERVER_LOCK_ACTIVE) return true;
+      if (!isLockEnabled) return true;
       const saved = getLockToken();
       if (saved) {
         const check = await fetch("/api/lock/status", { headers: authHeaders() })
@@ -2217,6 +2254,7 @@ function renderFebCineBoxHtml(serverLockActive = false) {
       document.getElementById("storageBadge").textContent = state.kvConnected ? "Server KV Synced" : "Browser LocalStorage";
       document.getElementById("xtreamHostLabel").textContent = location.host;
       document.getElementById("addonManifestLabel").textContent = \`\${location.origin}/manifest.json\`;
+      document.getElementById("lockStatusBadge").textContent = isLockEnabled ? "Password Active" : "No Lock";
     }
 
     async function refreshQuotaForWorld(worldObj) {
@@ -2288,7 +2326,10 @@ function renderFebCineBoxHtml(serverLockActive = false) {
           return boot();
         }
         const remote = await res.json();
-        if (remote?.cookies?.length) state = remote;
+        if (remote?.cookies?.length) {
+          state = remote;
+          isLockEnabled = Boolean(remote.webLockEnabled);
+        }
       } catch {}
 
       localStorage.setItem("fcb_local_state", JSON.stringify(state));
