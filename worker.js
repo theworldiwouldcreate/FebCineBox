@@ -1,6 +1,8 @@
 /**
  * FebCineBox — Full Single-File Cloudflare Worker
- * Exact showbox.js engine preserved + dynamic .m3u playlist endpoints (/playlist/active.m3u & /playlist/:worldId.m3u)
+ * Exact showbox.js engine preserved + single /playlist/active.m3u link,
+ * 720p & 1080p entries with finite duration, OpenSubtitles v3 capped to 5 links,
+ * and Edit (Name/Color) + Delete next to vault name with locked cookie.
  */
 
 const TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
@@ -383,9 +385,11 @@ async function getTMDBDetails(tmdbId, mediaType) {
     const releaseDate =
       mediaType === "tv" ? data.first_air_date : data.release_date;
     const year = releaseDate ? parseInt(releaseDate.split("-")[0], 10) : null;
-    return { title, year };
+    const runtimeSec =
+      Number(data.runtime || (Array.isArray(data.episode_run_time) ? data.episode_run_time[0] : 0) || 25) * 60;
+    return { title, year, durationSec: Math.max(60, runtimeSec) };
   } catch {
-    return { title: `TMDB ID ${tmdbId}`, year: null };
+    return { title: `TMDB ID ${tmdbId}`, year: null, durationSec: 1500 };
   }
 }
 
@@ -803,7 +807,7 @@ export function selectStreamsForCache(allStreams, mediaType = "movie", opts = {}
 }
 
 // ============================================================================
-// SERVER-SIDE KV CACHE + DYNAMIC M3U PLAYLIST BUILDER
+// SERVER-SIDE KV CACHE, OPENSUBTITLES V3 (MAX 5) & M3U BUILDER
 // ============================================================================
 async function getAppState(kv) {
   const saved = kv ? await kv.get("app:state", { type: "json" }) : null;
@@ -843,23 +847,43 @@ async function listCachedForCookie(kv, cookieId) {
   return items;
 }
 
-function pickBestStreamForM3u(links = []) {
-  if (!Array.isArray(links) || links.length === 0) return null;
-  const rank = { Original: 6, ORG: 6, "4K": 5, "1440p": 4, "1080p": 3, "720p": 2, "480p": 1, "360p": 0 };
-  return [...links].sort((a, b) => (rank[b.quality] ?? -1) - (rank[a.quality] ?? -1))[0];
+function pickUpToTwoQualityLinks(links = []) {
+  if (!Array.isArray(links) || links.length === 0) return [];
+  const norm = (q) => String(q || "").toLowerCase();
+  const l720 = links.find((l) => norm(l.quality).includes("720"));
+  const l1080 = links.find((l) => norm(l.quality).includes("1080"));
+  const picked = [];
+  if (l720) picked.push(l720);
+  if (l1080 && !picked.some((x) => x.url === l1080.url)) picked.push(l1080);
+
+  for (const l of links) {
+    if (picked.length >= 2) break;
+    if (!picked.some((x) => x.url === l.url)) picked.push(l);
+  }
+  return picked.slice(0, 2);
 }
 
-function buildM3uPlaylist(world, cachedItems) {
+function buildM3uPlaylist(origin, world, cachedItems) {
   const lines = [`#EXTM3U x-tvg-url="" playlist-name="FebCineBox - ${world?.name || "World"}"`];
   for (const item of cachedItems) {
-    const best = pickBestStreamForM3u(item.links);
-    if (!best?.url) continue;
+    const chosenLinks = pickUpToTwoQualityLinks(item.links);
     const minsLeft = Math.max(1, Math.ceil(((item.expiresAt || Date.now()) - Date.now()) / 60000));
+    const durationSec = Math.max(60, Number(item.durationSec) || 1500);
     const group = item.type === "series" ? "Series" : "Movies";
     const logoAttr = item.poster ? ` tvg-logo="${item.poster}"` : "";
-    const title = `${item.label} [${best.quality} · ${minsLeft}m left]`;
-    lines.push(`#EXTINF:-1${logoAttr} group-title="${group}",${title}`);
-    lines.push(best.url);
+    const topSubs = Array.isArray(item.subtitles) ? item.subtitles.slice(0, 5) : [];
+
+    for (const link of chosenLinks) {
+      if (!link?.url) continue;
+      const label = `${item.label} [${link.quality} · ${link.size} · ${minsLeft}m left]`;
+      lines.push(`#EXTINF:${durationSec}${logoAttr} group-title="${group}",${label}`);
+      for (const sub of topSubs) {
+        if (sub?.url) {
+          lines.push(`#EXTVLCOPT:sub-file=${origin}/api/sub-vtt?url=${encodeURIComponent(sub.url)}`);
+        }
+      }
+      lines.push(link.url);
+    }
   }
   return lines.join("\n") + "\n";
 }
@@ -917,6 +941,7 @@ async function fetchExternalIds(tmdbId, mediaType) {
   }
 }
 
+// OpenSubtitles v3 capped strictly to 4-5 links
 async function fetchOpenSubtitlesV3(imdbId, season, episode) {
   if (!imdbId || !imdbId.startsWith("tt")) return [];
   const target =
@@ -927,7 +952,7 @@ async function fetchOpenSubtitlesV3(imdbId, season, episode) {
     const res = await fetch(target, { headers: { "User-Agent": "FebCineBox/1.0" } });
     if (!res.ok) return [];
     const data = await res.json();
-    return (Array.isArray(data?.subtitles) ? data.subtitles : []).slice(0, 25).map((s, idx) => ({
+    return (Array.isArray(data?.subtitles) ? data.subtitles : []).slice(0, 5).map((s, idx) => ({
       id: `osv3-${idx}`,
       label: `${(s.lang || "eng").toUpperCase()} · ${s.title || "Subtitle"} [OS v3]`,
       url: s.url,
@@ -965,7 +990,7 @@ export default {
 
     const kv = getKv(env);
 
-    // Dynamic M3U Playlist Links (/playlist/active.m3u or /playlist/:worldId.m3u)
+    // Single M3U Playlist Endpoint (/playlist/active.m3u or /playlist/:worldId.m3u)
     const m3uMatch = path.match(/^\/playlist\/([^/]+)\.m3u$/i);
     if (m3uMatch && request.method === "GET") {
       const requestedId = decodeURIComponent(m3uMatch[1]);
@@ -978,13 +1003,13 @@ export default {
             ) || state.cookies[0];
 
       const cached = await listCachedForCookie(kv, targetWorld.id);
-      const body = buildM3uPlaylist(targetWorld, cached);
+      const body = buildM3uPlaylist(url.origin, targetWorld, cached);
 
       return new Response(body, {
         status: 200,
         headers: {
           "Content-Type": "audio/x-mpegurl; charset=utf-8",
-          "Content-Disposition": `inline; filename="${targetWorld.id}.m3u"`,
+          "Content-Disposition": 'inline; filename="febcinebox.m3u"',
           "Cache-Control": "no-store, no-cache, must-revalidate",
           ...CORS_HEADERS,
         },
@@ -1001,7 +1026,12 @@ export default {
       const body = await request.json();
       const state = await getAppState(kv);
       if (Array.isArray(body.cookies) && body.cookies.length > 0) {
-        state.cookies = body.cookies;
+        // Preserve existing uiCookie values so added cookies cannot be overwritten/edited
+        const existingById = new Map(state.cookies.map((c) => [c.id, c.uiCookie]));
+        state.cookies = body.cookies.map((c) => ({
+          ...c,
+          uiCookie: existingById.has(c.id) ? existingById.get(c.id) : String(c.uiCookie || ""),
+        }));
         const validIds = new Set(state.cookies.map((c) => c.id));
         for (const k of Object.keys(state.vaultFavorites)) {
           if (!validIds.has(k)) delete state.vaultFavorites[k];
@@ -1013,6 +1043,7 @@ export default {
       return jsonResponse({ ok: true, ...state, cached, kvConnected: Boolean(kv) });
     }
 
+    // Edit ONLY name & color — cookie is immutable once saved
     if (path === "/api/cookies/meta" && request.method === "PATCH") {
       const { cookieId, name, color } = await request.json();
       const state = await getAppState(kv);
@@ -1162,6 +1193,11 @@ export default {
 
       const picked = selectStreamsForCache(streams, mediaType, { ttlMinutes: mins });
       const finalStreams = picked.length > 0 ? picked : streams;
+      const topSubs = await fetchOpenSubtitlesV3(
+        ext.imdbId || "",
+        season ? Number(season) : "",
+        episode ? Number(episode) : ""
+      );
 
       const now = Date.now();
       const expiresAt = now + mins * 60000;
@@ -1179,12 +1215,14 @@ export default {
         imdbId: ext.imdbId || "",
         season: season ? Number(season) : null,
         episode: episode ? Number(episode) : null,
+        durationSec: mediaInfo?.durationSec || 1500,
         label,
         poster,
         ttlMinutes: mins,
         cachedAt: now,
         updatedAt: now,
         expiresAt,
+        subtitles: topSubs,
         links: finalStreams.map((s) => ({
           name: s.name || s.quality || "Stream",
           quality: s.quality || getQualityLabel(s),
@@ -1482,7 +1520,7 @@ function renderFebCineBoxHtml() {
         </div>
         <div class="q-row" id="qualityBar"></div>
         <div class="q-row">
-          <strong style="font-size:0.74rem;">Subtitles (OS v3):</strong>
+          <strong style="font-size:0.74rem;">Subtitles (OS v3 · max 5):</strong>
           <select id="subSelect" class="input" style="max-width:260px; padding:4px 8px; font-size:0.74rem;">
             <option value="">Off</option>
           </select>
@@ -1495,10 +1533,7 @@ function renderFebCineBoxHtml() {
         <h2 style="font-size:1rem; font-weight:800;">
           Catch in <span id="cachedWorldLabel">Main World</span>
         </h2>
-        <div style="display:flex; gap:6px; flex-wrap:wrap;">
-          <button class="btn btn-sm" id="copyActiveM3uBtn">Copy Active M3U</button>
-          <button class="btn btn-sm btn-accent" id="copyWorldM3uBtn">Copy World M3U</button>
-        </div>
+        <button class="btn btn-sm btn-accent" id="copyActiveM3uBtn">Copy TV M3U Link</button>
       </div>
       <div id="cachedList"></div>
     </section>
@@ -1510,6 +1545,7 @@ function renderFebCineBoxHtml() {
     <button class="nav-b" data-tab="cached">Catch (<span id="cachedCount">0</span>)</button>
   </nav>
 
+  <!-- Worlds Modal: Add Cookie (Locked after save) + Edit Name/Color & Delete next to Vault Name -->
   <div class="modal-bg" id="worldsModal">
     <div class="modal">
       <div class="row-top">
@@ -1517,7 +1553,7 @@ function renderFebCineBoxHtml() {
         <button class="btn btn-sm" onclick="closeModal('worldsModal')">Close</button>
       </div>
       <div style="display:grid; gap:8px; margin-bottom:14px; padding:10px; border:1.5px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-alt);">
-        <strong style="font-size:0.78rem;">Add Cookie World</strong>
+        <strong style="font-size:0.78rem;">Add Cookie World (Cookie cannot be edited after saving)</strong>
         <input class="input" id="wName" placeholder="World Name (e.g. Pod, Tyler, MATT)" />
         <div style="display:flex; gap:8px; align-items:center;">
           <span style="font-size:0.76rem; font-weight:700;">World Color:</span>
@@ -1531,7 +1567,7 @@ function renderFebCineBoxHtml() {
       </div>
 
       <div id="editWorldBox" style="display:none; margin-bottom:14px; padding:10px; border:1.5px solid var(--border); border-radius:var(--radius-sm); background:var(--world-soft);">
-        <strong style="font-size:0.78rem;">Edit World Name & Color (Cookie Hidden)</strong>
+        <strong style="font-size:0.78rem;">Edit World Name & Color (Cookie Locked)</strong>
         <input class="input" id="editWName" style="margin-top:6px;" placeholder="World Name" />
         <div style="display:flex; gap:8px; align-items:center; margin-top:6px;">
           <span style="font-size:0.76rem; font-weight:700;">Color:</span>
@@ -1574,19 +1610,16 @@ function renderFebCineBoxHtml() {
       el.textContent = msg;
     }
 
-    async function copyM3uLink(worldIdOrActive) {
-      const link = \`\${location.origin}/playlist/\${encodeURIComponent(worldIdOrActive)}.m3u\`;
+    // Single M3U link that always reflects the active vault
+    document.getElementById("copyActiveM3uBtn").onclick = async () => {
+      const link = \`\${location.origin}/playlist/active.m3u\`;
       try {
         await navigator.clipboard.writeText(link);
-        setBanner(\`Copied M3U link: \${link}\`, "ok");
+        setBanner(\`Copied TV M3U link (follows active vault): \${link}\`, "ok");
       } catch {
-        prompt("Copy this M3U playlist URL:", link);
+        prompt("Copy this TV M3U playlist URL:", link);
       }
-    }
-    window.copyM3uLink = copyM3uLink;
-
-    document.getElementById("copyActiveM3uBtn").onclick = () => copyM3uLink("active");
-    document.getElementById("copyWorldM3uBtn").onclick = () => copyM3uLink(getWorld()?.id || "world");
+    };
 
     function getContrastInk(hex) {
       const clean = String(hex || "#9B8AFB").replace("#", "");
@@ -1824,10 +1857,6 @@ function renderFebCineBoxHtml() {
 
         setBanner(\`Caught \${data.record.links.length} link(s) for "\${targetLabel}". Opening player...\`, "ok");
 
-        const imdbId = data.imdbId || "";
-        const subRes = await fetch(\`/api/subtitles?imdbId=\${encodeURIComponent(imdbId)}&season=\${payload.season || ""}&episode=\${payload.episode || ""}\`)
-          .then(r => r.json()).catch(() => ({ subtitles: [] }));
-
         const st = await fetch("/api/state").then(r => r.json()).catch(() => null);
         if (st?.cookies?.length) {
           state = st;
@@ -1835,7 +1864,7 @@ function renderFebCineBoxHtml() {
         }
         applyTheme();
         renderCatchList();
-        playRecord({ ...data.record, subtitles: subRes.subtitles || [] }, 0);
+        playRecord(data.record, 0);
       } catch (err) {
         setBanner(\`Request error: \${err.message}\`, "error");
       }
@@ -1859,7 +1888,7 @@ function renderFebCineBoxHtml() {
 
       const subSel = document.getElementById("subSelect");
       subSel.innerHTML = '<option value="">Off</option>';
-      (rec.subtitles || []).forEach(s => {
+      (rec.subtitles || []).slice(0, 5).forEach(s => {
         const opt = document.createElement("option");
         opt.value = s.url;
         opt.textContent = s.label;
@@ -1929,11 +1958,7 @@ function renderFebCineBoxHtml() {
           </div>
         \`;
 
-        card.querySelector("[data-play]").onclick = async () => {
-          const subRes = await fetch(\`/api/subtitles?imdbId=\${encodeURIComponent(rec.imdbId || "")}&season=\${rec.season || ""}&episode=\${rec.episode || ""}\`)
-            .then(r => r.json()).catch(() => ({ subtitles: [] }));
-          playRecord({ ...rec, subtitles: subRes.subtitles || [] }, 0);
-        };
+        card.querySelector("[data-play]").onclick = () => playRecord(rec, 0);
 
         card.querySelectorAll("[data-add]").forEach(btn => {
           btn.onclick = async () => {
@@ -2068,6 +2093,25 @@ function renderFebCineBoxHtml() {
       document.getElementById("editWorldBox").style.display = "block";
     };
 
+    window.deleteWorld = async (id) => {
+      if (state.cookies.length <= 1) {
+        setBanner("At least one Cookie World must remain.", "error");
+        return;
+      }
+      const next = state.cookies.filter(c => c.id !== id);
+      const nextActive = state.activeCookieId === id ? next[0].id : state.activeCookieId;
+      await fetch("/api/cookies", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cookies: next })
+      }).catch(() => {});
+      state.cookies = next;
+      state.activeCookieId = nextActive;
+      localStorage.setItem("fcb_local_state", JSON.stringify(state));
+      await switchWorld(state.activeCookieId);
+      renderWorldsList();
+    };
+
     document.getElementById("applyEditWorldBtn").onclick = async () => {
       if (!editingWorldId) return;
       const name = document.getElementById("editWName").value.trim();
@@ -2093,17 +2137,15 @@ function renderFebCineBoxHtml() {
     function renderWorldsList() {
       const box = document.getElementById("worldsList");
       box.innerHTML = state.cookies.map(w => \`
-        <div class="drawer" style="margin-bottom:8px; padding:8px; display:flex; justify-content:space-between; align-items:center; gap:8px;">
-          <div style="display:flex; align-items:center; gap:7px;">
+        <div class="drawer" style="margin-bottom:8px; padding:8px; display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;">
             <span class="dot" style="background:\${w.color}; width:12px; height:12px;"></span>
             <strong>\${w.name}</strong>
-            <span class="meta">(\${w.uiCookie ? "••••••••" : "Empty"})</span>
-          </div>
-          <div style="display:flex; gap:5px; flex-wrap:wrap;">
-            <button class="btn btn-sm" onclick="copyM3uLink('\${w.id}')">Copy M3U</button>
             <button class="btn btn-sm" onclick="startEditWorld('\${w.id}')">Edit</button>
-            <button class="btn btn-sm btn-accent" onclick="switchWorld('\${w.id}'); closeModal('worldsModal');">Use</button>
+            <button class="btn btn-sm" onclick="deleteWorld('\${w.id}')">Delete</button>
+            <span class="meta">(Cookie: \${w.uiCookie ? "•••••••• Locked" : "Empty"})</span>
           </div>
+          <button class="btn btn-sm btn-accent" onclick="switchWorld('\${w.id}'); closeModal('worldsModal');">Use</button>
         </div>
       \`).join("");
     }
