@@ -1,12 +1,7 @@
 /**
  * FebCineBox — Full Single-File Cloudflare Worker
- * Includes:
- * - Exact showbox.js engine + compact ORG < (720p & 1080p) rule
- * - Password Web Lock protecting the web UI & /api/* routes (editable in-app or via env.WEB_PASSWORD)
- * - Cache-only workflow (no auto-play on catch; play from Catch tab)
- * - Bulk Season Episode Range Caching (From Ep -> To Ep) with 4.5s delay between episodes
- * - Single Stremio/Nuvio Add-on link (/manifest.json & /stream/:type/:id.json) reflecting ONLY the active Cookie World's cache
- * - Xtream Codes API (/player_api.php, /movie/..., /series/...) with quality-separated series
+ * Exact showbox.js engine preserved + Auto quota check on load & world switch,
+ * clean layout, Xtream Codes API, single active-world add-on, and web lock.
  */
 
 const TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
@@ -1136,7 +1131,6 @@ export default {
       const reqSeason = stremioType === "series" ? Number(parts[1]) || null : null;
       const reqEpisode = stremioType === "series" ? Number(parts[2]) || null : null;
 
-      // Resolve incoming IMDb or TMDB id to TMDB id for matching active vault's cached items
       let targetTmdbId = baseId.startsWith("tmdb:") ? baseId.replace("tmdb:", "") : "";
       if (!targetTmdbId && /^\d+$/.test(baseId)) targetTmdbId = baseId;
       if (!targetTmdbId && baseId.startsWith("tt")) {
@@ -1147,7 +1141,6 @@ export default {
         if (hit?.id) targetTmdbId = String(hit.id);
       }
 
-      // Strictly read ONLY from the currently active Cookie World's KV cache
       const activeCached = await listCachedForCookie(kv, state.activeCookieId);
       const matchingRecords = activeCached.filter((rec) => {
         const sameId =
@@ -1646,7 +1639,6 @@ function renderFebCineBoxHtml(serverLockActive = false) {
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { font-family: 'Plus Jakarta Sans', sans-serif; background: var(--bg); color: var(--text); padding-bottom: 78px; }
 
-    /* Password Lock Overlay */
     .lock-screen {
       position: fixed; inset: 0; z-index: 100; background: var(--bg);
       display: none; align-items: center; justify-content: center; padding: 16px;
@@ -1675,7 +1667,7 @@ function renderFebCineBoxHtml(serverLockActive = false) {
       background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); cursor: pointer;
     }
     .btn-accent { background: var(--world-color); color: var(--world-ink); }
-    .btn-sm { padding: 4px 8px; font-size: 0.72rem; }
+    .btn-sm { padding: 4px 8px; font-size: 0.72rem; white-space: nowrap; }
 
     .strip { display: flex; gap: 7px; overflow-x: auto; padding-bottom: 4px; scrollbar-width: none; }
     .strip::-webkit-scrollbar { display: none; }
@@ -1692,8 +1684,9 @@ function renderFebCineBoxHtml(serverLockActive = false) {
       border: 1.5px solid var(--border); background: var(--world-soft);
       display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 0.74rem;
     }
-    .q-track { flex: 1; max-width: 140px; height: 8px; border-radius: 999px; border: 1.5px solid var(--border); background: var(--surface); overflow: hidden; }
-    .q-fill { height: 100%; background: var(--world-color); width: 0%; }
+    .q-summary { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .q-track { flex: 0 0 84px; height: 8px; border-radius: 999px; border: 1.5px solid var(--border); background: var(--surface); overflow: hidden; }
+    .q-fill { height: 100%; background: var(--world-color); width: 0%; transition: width 0.25s ease; }
 
     .status-banner {
       margin-bottom: 12px; padding: 9px 12px; border-radius: var(--radius-sm);
@@ -1711,6 +1704,13 @@ function renderFebCineBoxHtml(serverLockActive = false) {
       padding: 8px 11px; border-radius: var(--radius-sm); border: 1.5px solid var(--border);
       background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm);
     }
+    .options-bar {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 8px; margin-bottom: 10px;
+    }
+    .opt-field { display: flex; flex-direction: column; gap: 4px; }
+    .opt-label { font-size: 0.72rem; font-weight: 800; color: var(--muted); }
+
     .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; margin-top: 10px; }
     .card {
       background: var(--surface); border: 1.5px solid var(--border); border-radius: var(--radius);
@@ -1785,7 +1785,6 @@ function renderFebCineBoxHtml(serverLockActive = false) {
   </style>
 </head>
 <body>
-  <!-- PASSWORD LOCK SCREEN -->
   <div class="lock-screen" id="lockScreen">
     <div class="lock-card">
       <div style="display:flex; align-items:center; gap:8px;">
@@ -1816,7 +1815,7 @@ function renderFebCineBoxHtml(serverLockActive = false) {
     </div>
     <div class="strip" id="worldStrip"></div>
     <div class="quota-strip">
-      <div><strong id="qWorldName">Main World</strong>: <span id="qStatusText">Tap Check Quota</span></div>
+      <div class="q-summary"><strong id="qWorldName">Main World</strong>: <span id="qStatusText">Checking...</span></div>
       <div class="q-track"><div class="q-fill" id="qFill"></div></div>
       <button class="btn btn-sm" id="checkQuotaBtn">Check Quota</button>
     </div>
@@ -1832,10 +1831,10 @@ function renderFebCineBoxHtml(serverLockActive = false) {
           <button class="btn btn-accent" id="searchBtn">Search</button>
         </div>
 
-        <div style="display:flex; gap:10px; align-items:center; margin-bottom:10px; flex-wrap:wrap;">
-          <div style="display:flex; gap:6px; align-items:center;">
-            <strong style="font-size:0.75rem;">Catch TTL:</strong>
-            <select id="defaultTtlSelect" class="input" style="max-width:155px; padding:5px 8px; font-size:0.75rem;">
+        <div class="options-bar">
+          <div class="opt-field">
+            <span class="opt-label">Catch TTL</span>
+            <select id="defaultTtlSelect" class="input" style="padding:6px 8px; font-size:0.76rem;">
               <option value="20">20 minutes</option>
               <option value="60" selected>1 hour (60m)</option>
               <option value="120">2 hours (120m)</option>
@@ -1844,9 +1843,9 @@ function renderFebCineBoxHtml(serverLockActive = false) {
               <option value="1440">24 hours</option>
             </select>
           </div>
-          <div style="display:flex; gap:6px; align-items:center;">
-            <strong style="font-size:0.75rem;">Episode Quality:</strong>
-            <select id="epQualityModeSelect" class="input" style="max-width:185px; padding:5px 8px; font-size:0.75rem;">
+          <div class="opt-field">
+            <span class="opt-label">Episode Quality</span>
+            <select id="epQualityModeSelect" class="input" style="padding:6px 8px; font-size:0.76rem;">
               <option value="standard" selected>Standard (720p HLS)</option>
               <option value="hq">High Quality (1080p)</option>
             </select>
@@ -1892,7 +1891,6 @@ function renderFebCineBoxHtml(serverLockActive = false) {
     </section>
 
     <section id="tabCached" style="display:none;">
-      <!-- SINGLE STREMIO/NUVIO ADD-ON + XTREAM CODES TV SETUP -->
       <div class="catch-card" style="background:var(--world-soft);">
         <div class="row-top" style="margin-bottom:6px;">
           <strong style="font-size:0.86rem;">Add-on & Xtream TV Links</strong>
@@ -1999,6 +1997,7 @@ function renderFebCineBoxHtml(serverLockActive = false) {
     let inspectedFavWorld = null;
     let editingWorldId = null;
     let bulkStopFlag = false;
+    let quotaReqSeq = 0;
 
     const getWorld = () => state.cookies.find(c => c.id === state.activeCookieId) || state.cookies[0];
     const closeModal = (id) => document.getElementById(id).classList.remove("open");
@@ -2152,6 +2151,46 @@ function renderFebCineBoxHtml(serverLockActive = false) {
       document.getElementById("addonManifestLabel").textContent = \`\${location.origin}/manifest.json\`;
     }
 
+    async function refreshQuotaForWorld(worldObj) {
+      const target = worldObj || getWorld();
+      if (!target) return;
+      const seq = ++quotaReqSeq;
+      document.getElementById("qWorldName").textContent = target.name;
+      document.getElementById("qStatusText").textContent = "Checking...";
+      document.getElementById("qFill").style.width = "0%";
+
+      try {
+        const res = await fetch("/api/cookies/quota", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ cookieId: target.id })
+        });
+        const data = await res.json();
+        if (seq !== quotaReqSeq) return;
+        const q = data.quota;
+        if (!q?.configured) {
+          document.getElementById("qStatusText").textContent = "No cookie set";
+          document.getElementById("qFill").style.width = "0%";
+          return;
+        }
+        if (!q.healthy) {
+          document.getElementById("qStatusText").textContent = q.status || "Check failed";
+          document.getElementById("qFill").style.width = "0%";
+          return;
+        }
+        const pct = q.limitGB > 0 ? Math.max(4, Math.min(100, (q.remainingGB / q.limitGB) * 100)) : 100;
+        document.getElementById("qStatusText").textContent = q.isVip ? "VIP" : \`\${q.remainingGB} / \${q.limitGB} GB left\`;
+        document.getElementById("qFill").style.width = pct + "%";
+      } catch {
+        if (seq === quotaReqSeq) {
+          document.getElementById("qStatusText").textContent = "Check failed";
+          document.getElementById("qFill").style.width = "0%";
+        }
+      }
+    }
+
+    document.getElementById("checkQuotaBtn").onclick = () => refreshQuotaForWorld(getWorld());
+
     document.getElementById("brandHomeBtn").onclick = () => {
       switchTab("discover");
       backToCatalog();
@@ -2188,6 +2227,7 @@ function renderFebCineBoxHtml(serverLockActive = false) {
       renderWorldStrip();
       applyTheme();
       renderCatchList();
+      refreshQuotaForWorld(getWorld());
       setInterval(() => {
         if (document.getElementById("tabCached").style.display !== "none") renderCatchList();
       }, 15000);
@@ -2208,6 +2248,11 @@ function renderFebCineBoxHtml(serverLockActive = false) {
 
     async function switchWorld(id) {
       state.activeCookieId = id;
+      const nextWorld = getWorld();
+      document.getElementById("qWorldName").textContent = nextWorld?.name || "World";
+      document.getElementById("qStatusText").textContent = "Checking...";
+      document.getElementById("qFill").style.width = "0%";
+
       localStorage.setItem("fcb_local_state", JSON.stringify(state));
       await fetch("/api/cookies/active", {
         method: "POST",
@@ -2220,30 +2265,8 @@ function renderFebCineBoxHtml(serverLockActive = false) {
       applyTheme();
       renderCatalog();
       renderCatchList();
+      refreshQuotaForWorld(getWorld());
     }
-
-    document.getElementById("checkQuotaBtn").onclick = async () => {
-      const w = getWorld();
-      document.getElementById("qStatusText").textContent = "Checking...";
-      const res = await fetch("/api/cookies/quota", {
-        method: "POST",
-        headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ cookieId: w.id })
-      });
-      const data = await res.json();
-      const q = data.quota;
-      if (!q?.configured) {
-        document.getElementById("qStatusText").textContent = "No cookie set";
-        return;
-      }
-      if (!q.healthy) {
-        document.getElementById("qStatusText").textContent = q.status || "Check failed";
-        return;
-      }
-      const pct = q.limitGB > 0 ? Math.max(4, Math.min(100, (q.remainingGB / q.limitGB) * 100)) : 100;
-      document.getElementById("qStatusText").textContent = q.isVip ? "VIP" : \`\${q.remainingGB} / \${q.limitGB} GB left\`;
-      document.getElementById("qFill").style.width = pct + "%";
-    };
 
     async function loadCatalog(endpoint, heading, q = "") {
       document.getElementById("catHeading").textContent = heading;
@@ -2732,6 +2755,9 @@ function renderFebCineBoxHtml(serverLockActive = false) {
       renderWorldStrip();
       renderWorldsList();
       applyTheme();
+      if (target.id === state.activeCookieId) {
+        document.getElementById("qWorldName").textContent = target.name;
+      }
     };
 
     function renderWorldsList() {
