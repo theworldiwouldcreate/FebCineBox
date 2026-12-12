@@ -1,8 +1,7 @@
 /**
  * FebCineBox — Full Single-File Cloudflare Worker
- * Exact showbox.js engine preserved + single /playlist/active.m3u link,
- * 720p & 1080p entries with finite duration, OpenSubtitles v3 capped to 5 links,
- * and Edit (Name/Color) + Delete next to vault name with locked cookie.
+ * Exact showbox.js engine preserved + Single-Login Xtream Codes API (/player_api.php, /movie/..., /series/...)
+ * + Configurable Xtream Username & Password stored in KV + Copy Server Link UI.
  */
 
 const TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
@@ -32,6 +31,11 @@ const DEFAULT_COOKIES = [
     enabled: true,
   },
 ];
+
+const DEFAULT_XTREAM = {
+  username: "febcinebox",
+  password: "123456",
+};
 
 function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -387,9 +391,9 @@ async function getTMDBDetails(tmdbId, mediaType) {
     const year = releaseDate ? parseInt(releaseDate.split("-")[0], 10) : null;
     const runtimeSec =
       Number(data.runtime || (Array.isArray(data.episode_run_time) ? data.episode_run_time[0] : 0) || 25) * 60;
-    return { title, year, durationSec: Math.max(60, runtimeSec) };
+    return { title, year, overview: data.overview || "", durationSec: Math.max(60, runtimeSec) };
   } catch {
-    return { title: `TMDB ID ${tmdbId}`, year: null, durationSec: 1500 };
+    return { title: `TMDB ID ${tmdbId}`, year: null, overview: "", durationSec: 1500 };
   }
 }
 
@@ -807,7 +811,7 @@ export function selectStreamsForCache(allStreams, mediaType = "movie", opts = {}
 }
 
 // ============================================================================
-// SERVER-SIDE KV CACHE, OPENSUBTITLES V3 (MAX 5) & M3U BUILDER
+// KV STATE, XTREAM CODES API (/player_api.php) & STREAM REDIRECTS
 // ============================================================================
 async function getAppState(kv) {
   const saved = kv ? await kv.get("app:state", { type: "json" }) : null;
@@ -817,7 +821,11 @@ async function getAppState(kv) {
     cookies.find((c) => c.id === saved?.activeCookieId)?.id || cookies[0].id;
   const vaultFavorites =
     saved?.vaultFavorites && typeof saved.vaultFavorites === "object" ? { ...saved.vaultFavorites } : {};
-  return { cookies, activeCookieId, vaultFavorites };
+  const xtream = {
+    username: String(saved?.xtream?.username || DEFAULT_XTREAM.username),
+    password: String(saved?.xtream?.password || DEFAULT_XTREAM.password),
+  };
+  return { cookies, activeCookieId, vaultFavorites, xtream };
 }
 
 async function saveAppState(kv, state) {
@@ -847,45 +855,143 @@ async function listCachedForCookie(kv, cookieId) {
   return items;
 }
 
-function pickUpToTwoQualityLinks(links = []) {
-  if (!Array.isArray(links) || links.length === 0) return [];
-  const norm = (q) => String(q || "").toLowerCase();
-  const l720 = links.find((l) => norm(l.quality).includes("720"));
-  const l1080 = links.find((l) => norm(l.quality).includes("1080"));
-  const picked = [];
-  if (l720) picked.push(l720);
-  if (l1080 && !picked.some((x) => x.url === l1080.url)) picked.push(l1080);
-
-  for (const l of links) {
-    if (picked.length >= 2) break;
-    if (!picked.some((x) => x.url === l.url)) picked.push(l);
-  }
-  return picked.slice(0, 2);
+function detectExtension(url = "") {
+  const clean = String(url).split("?")[0].toLowerCase();
+  if (clean.endsWith(".m3u8")) return "m3u8";
+  if (clean.endsWith(".mkv")) return "mkv";
+  if (clean.endsWith(".ts")) return "ts";
+  return "mp4";
 }
 
-function buildM3uPlaylist(origin, world, cachedItems) {
-  const lines = [`#EXTM3U x-tvg-url="" playlist-name="FebCineBox - ${world?.name || "World"}"`];
-  for (const item of cachedItems) {
-    const chosenLinks = pickUpToTwoQualityLinks(item.links);
-    const minsLeft = Math.max(1, Math.ceil(((item.expiresAt || Date.now()) - Date.now()) / 60000));
-    const durationSec = Math.max(60, Number(item.durationSec) || 1500);
-    const group = item.type === "series" ? "Series" : "Movies";
-    const logoAttr = item.poster ? ` tvg-logo="${item.poster}"` : "";
-    const topSubs = Array.isArray(item.subtitles) ? item.subtitles.slice(0, 5) : [];
+function numericIdFromString(str) {
+  let hash = 2166136261;
+  const s = String(str);
+  for (let i = 0; i < s.length; i++) {
+    hash ^= s.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return Math.abs(hash >>> 0) % 899999 + 100000;
+}
 
-    for (const link of chosenLinks) {
-      if (!link?.url) continue;
-      const label = `${item.label} [${link.quality} · ${link.size} · ${minsLeft}m left]`;
-      lines.push(`#EXTINF:${durationSec}${logoAttr} group-title="${group}",${label}`);
-      for (const sub of topSubs) {
-        if (sub?.url) {
-          lines.push(`#EXTVLCOPT:sub-file=${origin}/api/sub-vtt?url=${encodeURIComponent(sub.url)}`);
-        }
+function formatDurationHMS(sec = 1500) {
+  const total = Math.max(60, Number(sec) || 1500);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = Math.floor(total % 60);
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+// Resolves Xtream username/password:
+// - Universal username -> active Cookie World
+// - Or vault name/ID -> specific Cookie World if used later
+function authenticateXtream(state, username, password) {
+  const u = String(username || "").trim();
+  const p = String(password || "").trim();
+  if (!u || p !== state.xtream.password) return null;
+
+  if (u.toLowerCase() === state.xtream.username.toLowerCase() || u.toLowerCase() === "active") {
+    return state.cookies.find((c) => c.id === state.activeCookieId) || state.cookies[0];
+  }
+
+  const specificVault = state.cookies.find(
+    (c) => c.id.toLowerCase() === u.toLowerCase() || c.name.toLowerCase() === u.toLowerCase()
+  );
+  return specificVault || null;
+}
+
+// Flatten caught records into Xtream VOD Movies & Series Episodes (with 720p & 1080p entries)
+function buildXtreamCatalog(cachedItems) {
+  const vodStreams = [];
+  const seriesMap = new Map();
+  const streamLookup = new Map();
+
+  for (const item of cachedItems) {
+    const links = Array.isArray(item.links) ? item.links : [];
+    const ext = detectExtension(links[0]?.url || "");
+    const minsLeft = Math.max(1, Math.ceil(((item.expiresAt || Date.now()) - Date.now()) / 60000));
+    const durSec = Math.max(60, Number(item.durationSec) || 1500);
+
+    if (item.type === "movie") {
+      // Create an entry for each caught quality (e.g., 1080p & 720p)
+      links.forEach((lnk, idx) => {
+        const streamId = numericIdFromString(`${item.key}:m:${idx}`);
+        const qExt = detectExtension(lnk.url);
+        streamLookup.set(String(streamId), { url: lnk.url, ext: qExt, item, link: lnk });
+
+        vodStreams.push({
+          num: vodStreams.length + 1,
+          name: `${item.label} [${lnk.quality} · ${lnk.size} · ${minsLeft}m]`,
+          stream_type: "movie",
+          stream_id: streamId,
+          stream_icon: item.poster || "",
+          rating: "8.0",
+          rating_5based: 4.0,
+          added: String(Math.floor((item.cachedAt || Date.now()) / 1000)),
+          category_id: "1",
+          container_extension: qExt,
+          custom_sid: "",
+          direct_source: lnk.url,
+          _durationSec: durSec,
+          _overview: item.overview || "",
+        });
+      });
+    } else {
+      const seriesId = numericIdFromString(`series:${item.tmdbId || item.label}`);
+      const baseTitle = item.label.replace(/\s+S\d+E\d+.*$/i, "").trim() || item.label;
+
+      if (!seriesMap.has(seriesId)) {
+        seriesMap.set(seriesId, {
+          series_id: seriesId,
+          name: baseTitle,
+          cover: item.poster || "",
+          plot: item.overview || "",
+          cast: "",
+          director: "",
+          genre: "Caught Series",
+          releaseDate: "",
+          last_modified: String(Math.floor((item.updatedAt || Date.now()) / 1000)),
+          rating: "8.5",
+          rating_5based: 4.3,
+          backdrop_path: item.poster ? [item.poster] : [],
+          youtube_trailer: "",
+          episode_run_time: String(Math.round(durSec / 60)),
+          category_id: "2",
+          episodesBySeason: {},
+        });
       }
-      lines.push(link.url);
+
+      const sEntry = seriesMap.get(seriesId);
+      const sNum = String(item.season || 1);
+      if (!sEntry.episodesBySeason[sNum]) sEntry.episodesBySeason[sNum] = [];
+
+      links.forEach((lnk, idx) => {
+        const epId = numericIdFromString(`${item.key}:e:${idx}`);
+        const qExt = detectExtension(lnk.url);
+        streamLookup.set(String(epId), { url: lnk.url, ext: qExt, item, link: lnk });
+
+        sEntry.episodesBySeason[sNum].push({
+          id: String(epId),
+          episode_num: Number(item.episode) || 1,
+          title: `${item.label} [${lnk.quality} · ${lnk.size} · ${minsLeft}m]`,
+          container_extension: qExt,
+          info: {
+            movie_image: item.poster || "",
+            plot: item.overview || "",
+            releasedate: "",
+            rating: 8.5,
+            duration_secs: durSec,
+            duration: formatDurationHMS(durSec),
+          },
+          custom_sid: "",
+          added: String(Math.floor((item.cachedAt || Date.now()) / 1000)),
+          season: Number(item.season) || 1,
+          direct_source: lnk.url,
+        });
+      });
     }
   }
-  return lines.join("\n") + "\n";
+
+  return { vodStreams, seriesMap, streamLookup };
 }
 
 async function inspectCookieQuota(rawCookie) {
@@ -941,7 +1047,6 @@ async function fetchExternalIds(tmdbId, mediaType) {
   }
 }
 
-// OpenSubtitles v3 capped strictly to 4-5 links
 async function fetchOpenSubtitlesV3(imdbId, season, episode) {
   if (!imdbId || !imdbId.startsWith("tt")) return [];
   const target =
@@ -990,43 +1095,158 @@ export default {
 
     const kv = getKv(env);
 
-    // Single M3U Playlist Endpoint (/playlist/active.m3u or /playlist/:worldId.m3u)
-    const m3uMatch = path.match(/^\/playlist\/([^/]+)\.m3u$/i);
-    if (m3uMatch && request.method === "GET") {
-      const requestedId = decodeURIComponent(m3uMatch[1]);
+    // ========================================================================
+    // XTREAM CODES API ENDPOINT (/player_api.php)
+    // ========================================================================
+    if (path === "/player_api.php") {
+      const username = url.searchParams.get("username") || "";
+      const password = url.searchParams.get("password") || "";
+      const action = url.searchParams.get("action") || "";
+
       const state = await getAppState(kv);
-      const targetWorld =
-        requestedId.toLowerCase() === "active"
-          ? state.cookies.find((c) => c.id === state.activeCookieId) || state.cookies[0]
-          : state.cookies.find(
-              (c) => c.id === requestedId || c.name.toLowerCase() === requestedId.toLowerCase()
-            ) || state.cookies[0];
+      const world = authenticateXtream(state, username, password);
 
-      const cached = await listCachedForCookie(kv, targetWorld.id);
-      const body = buildM3uPlaylist(url.origin, targetWorld, cached);
+      if (!world) {
+        return jsonResponse({ user_info: { auth: 0, status: "Disabled" } }, 200);
+      }
 
-      return new Response(body, {
-        status: 200,
-        headers: {
-          "Content-Type": "audio/x-mpegurl; charset=utf-8",
-          "Content-Disposition": 'inline; filename="febcinebox.m3u"',
-          "Cache-Control": "no-store, no-cache, must-revalidate",
-          ...CORS_HEADERS,
-        },
-      });
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!action) {
+        return jsonResponse({
+          user_info: {
+            username,
+            password,
+            message: `FebCineBox (${world.name})`,
+            auth: 1,
+            status: "Active",
+            exp_date: String(nowSec + 31536000),
+            is_trial: "0",
+            active_cons: "1",
+            created_at: String(nowSec - 86400),
+            max_connections: "5",
+            allowed_output_formats: ["m3u8", "ts", "mp4", "mkv"],
+          },
+          server_info: {
+            url: url.hostname,
+            port: "443",
+            https_port: "443",
+            server_protocol: "https",
+            rtmp_port: "8880",
+            timezone: "Asia/Kolkata",
+            timestamp_now: nowSec,
+            time_now: new Date().toISOString().replace("T", " ").slice(0, 19),
+          },
+        });
+      }
+
+      const cachedItems = await listCachedForCookie(kv, world.id);
+      const { vodStreams, seriesMap } = buildXtreamCatalog(cachedItems);
+
+      if (action === "get_live_categories" || action === "get_live_streams") {
+        return jsonResponse([]);
+      }
+
+      if (action === "get_vod_categories") {
+        return jsonResponse([{ category_id: "1", category_name: `${world.name} Movies`, parent_id: 0 }]);
+      }
+
+      if (action === "get_vod_streams") {
+        return jsonResponse(vodStreams);
+      }
+
+      if (action === "get_vod_info") {
+        const vodId = String(url.searchParams.get("vod_id") || "");
+        const hit = vodStreams.find((v) => String(v.stream_id) === vodId);
+        if (!hit) return jsonResponse({ info: {}, movie_data: {} });
+        return jsonResponse({
+          info: {
+            movie_image: hit.stream_icon,
+            plot: hit._overview || "",
+            duration_secs: hit._durationSec || 5400,
+            duration: formatDurationHMS(hit._durationSec || 5400),
+            rating: hit.rating,
+          },
+          movie_data: {
+            stream_id: hit.stream_id,
+            name: hit.name,
+            added: hit.added,
+            category_id: "1",
+            container_extension: hit.container_extension,
+            custom_sid: "",
+            direct_source: hit.direct_source,
+          },
+        });
+      }
+
+      if (action === "get_series_categories") {
+        return jsonResponse([{ category_id: "2", category_name: `${world.name} Series`, parent_id: 0 }]);
+      }
+
+      if (action === "get_series") {
+        const list = Array.from(seriesMap.values()).map(({ episodesBySeason, ...rest }) => rest);
+        return jsonResponse(list);
+      }
+
+      if (action === "get_series_info") {
+        const seriesId = Number(url.searchParams.get("series_id") || 0);
+        const sObj = seriesMap.get(seriesId);
+        if (!sObj) return jsonResponse({ seasons: [], info: {}, episodes: {} });
+        const { episodesBySeason, ...info } = sObj;
+        const seasons = Object.keys(episodesBySeason).map((sNum) => ({
+          season_number: Number(sNum),
+          name: `Season ${sNum}`,
+          episode_count: episodesBySeason[sNum].length,
+          cover: info.cover || "",
+        }));
+        return jsonResponse({ seasons, info, episodes: episodesBySeason });
+      }
+
+      return jsonResponse([]);
     }
 
+    // ========================================================================
+    // XTREAM VOD & SERIES STREAM REDIRECT (/movie/:u/:p/:id.:ext & /series/:u/:p/:id.:ext)
+    // ========================================================================
+    const xtreamPlayMatch = path.match(/^\/(movie|series)\/([^/]+)\/([^/]+)\/(\d+)(?:\.[a-z0-9]+)?$/i);
+    if (xtreamPlayMatch) {
+      const username = decodeURIComponent(xtreamPlayMatch[2]);
+      const password = decodeURIComponent(xtreamPlayMatch[3]);
+      const streamId = xtreamPlayMatch[4];
+
+      const state = await getAppState(kv);
+      const world = authenticateXtream(state, username, password);
+      if (!world) return new Response("Unauthorized", { status: 401 });
+
+      const cachedItems = await listCachedForCookie(kv, world.id);
+      const { streamLookup } = buildXtreamCatalog(cachedItems);
+      const hit = streamLookup.get(streamId);
+      if (!hit?.url) return new Response("Stream expired or not found", { status: 404 });
+
+      return Response.redirect(hit.url, 302);
+    }
+
+    // ========================================================================
+    // APP STATE & SETTINGS ENDPOINTS
+    // ========================================================================
     if (path === "/api/state" && request.method === "GET") {
       const state = await getAppState(kv);
       const cached = await listCachedForCookie(kv, state.activeCookieId);
       return jsonResponse({ ...state, cached, kvConnected: Boolean(kv) });
     }
 
+    if (path === "/api/xtream" && request.method === "PUT") {
+      const { username, password } = await request.json();
+      const state = await getAppState(kv);
+      if (String(username || "").trim()) state.xtream.username = String(username).trim();
+      if (String(password || "").trim()) state.xtream.password = String(password).trim();
+      await saveAppState(kv, state);
+      return jsonResponse({ ok: true, xtream: state.xtream });
+    }
+
     if (path === "/api/cookies" && request.method === "PUT") {
       const body = await request.json();
       const state = await getAppState(kv);
       if (Array.isArray(body.cookies) && body.cookies.length > 0) {
-        // Preserve existing uiCookie values so added cookies cannot be overwritten/edited
         const existingById = new Map(state.cookies.map((c) => [c.id, c.uiCookie]));
         state.cookies = body.cookies.map((c) => ({
           ...c,
@@ -1043,7 +1263,6 @@ export default {
       return jsonResponse({ ok: true, ...state, cached, kvConnected: Boolean(kv) });
     }
 
-    // Edit ONLY name & color — cookie is immutable once saved
     if (path === "/api/cookies/meta" && request.method === "PATCH") {
       const { cookieId, name, color } = await request.json();
       const state = await getAppState(kv);
@@ -1216,6 +1435,7 @@ export default {
         season: season ? Number(season) : null,
         episode: episode ? Number(episode) : null,
         durationSec: mediaInfo?.durationSec || 1500,
+        overview: mediaInfo?.overview || "",
         label,
         poster,
         ttlMinutes: mins,
@@ -1529,12 +1749,28 @@ function renderFebCineBoxHtml() {
     </section>
 
     <section id="tabCached" style="display:none;">
-      <div class="row-top" style="margin-bottom:10px;">
-        <h2 style="font-size:1rem; font-weight:800;">
-          Catch in <span id="cachedWorldLabel">Main World</span>
-        </h2>
-        <button class="btn btn-sm btn-accent" id="copyActiveM3uBtn">Copy TV M3U Link</button>
+      <!-- XTREAM CODES TV SETUP BOX (SINGLE SERVER LINK + EDITABLE USERNAME/PASSWORD) -->
+      <div class="catch-card" style="background:var(--world-soft);">
+        <div class="row-top" style="margin-bottom:6px;">
+          <strong style="font-size:0.86rem;">Xtream TV Server (Movies & Series VOD)</strong>
+          <button class="btn btn-sm btn-accent" id="copyXtreamServerBtn">Copy Xtream Server</button>
+        </div>
+        <div class="meta" style="margin-bottom:8px;">
+          Server address (Use HTTPS ON): <strong id="xtreamHostLabel"></strong>
+        </div>
+        <div style="display:grid; grid-template-columns:1fr 1fr auto; gap:6px; align-items:center;">
+          <input class="input" id="xtreamUserInput" placeholder="Username" style="padding:6px 8px; font-size:0.76rem;" />
+          <input class="input" id="xtreamPassInput" placeholder="Password" style="padding:6px 8px; font-size:0.76rem;" />
+          <button class="btn btn-sm btn-accent" id="saveXtreamBtn">Save</button>
+        </div>
+        <div class="meta" style="margin-top:6px;">
+          Follows your active Cookie World automatically (or use a vault name as Username later).
+        </div>
       </div>
+
+      <h2 style="font-size:1rem; font-weight:800; margin-bottom:10px;">
+        Catch in <span id="cachedWorldLabel">Main World</span>
+      </h2>
       <div id="cachedList"></div>
     </section>
   </main>
@@ -1545,7 +1781,6 @@ function renderFebCineBoxHtml() {
     <button class="nav-b" data-tab="cached">Catch (<span id="cachedCount">0</span>)</button>
   </nav>
 
-  <!-- Worlds Modal: Add Cookie (Locked after save) + Edit Name/Color & Delete next to Vault Name -->
   <div class="modal-bg" id="worldsModal">
     <div class="modal">
       <div class="row-top">
@@ -1593,7 +1828,14 @@ function renderFebCineBoxHtml() {
   </div>
 
   <script>
-    let state = { cookies: [], activeCookieId: "world", vaultFavorites: {}, cached: [], kvConnected: false };
+    let state = {
+      cookies: [],
+      activeCookieId: "world",
+      vaultFavorites: {},
+      cached: [],
+      xtream: { username: "febcinebox", password: "123456" },
+      kvConnected: false
+    };
     let catalog = [];
     let activeSeriesDetail = null;
     let shakaPlayer = null;
@@ -1610,14 +1852,34 @@ function renderFebCineBoxHtml() {
       el.textContent = msg;
     }
 
-    // Single M3U link that always reflects the active vault
-    document.getElementById("copyActiveM3uBtn").onclick = async () => {
-      const link = \`\${location.origin}/playlist/active.m3u\`;
+    // Copy Xtream Server Address (hostname for Use HTTPS ON)
+    document.getElementById("copyXtreamServerBtn").onclick = async () => {
+      const serverAddr = location.host;
       try {
-        await navigator.clipboard.writeText(link);
-        setBanner(\`Copied TV M3U link (follows active vault): \${link}\`, "ok");
+        await navigator.clipboard.writeText(serverAddr);
+        setBanner(\`Copied Xtream Server Address: \${serverAddr}\`, "ok");
       } catch {
-        prompt("Copy this TV M3U playlist URL:", link);
+        prompt("Copy Xtream Server Address:", serverAddr);
+      }
+    };
+
+    document.getElementById("saveXtreamBtn").onclick = async () => {
+      const username = document.getElementById("xtreamUserInput").value.trim();
+      const password = document.getElementById("xtreamPassInput").value.trim();
+      if (!username || !password) {
+        setBanner("Enter both Xtream username and password.", "error");
+        return;
+      }
+      const res = await fetch("/api/xtream", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password })
+      }).then(r => r.json()).catch(() => null);
+
+      if (res?.ok) {
+        state.xtream = res.xtream;
+        localStorage.setItem("fcb_local_state", JSON.stringify(state));
+        setBanner(\`Saved Xtream Login (\${username} / \${password})\`, "ok");
       }
     };
 
@@ -1644,6 +1906,9 @@ function renderFebCineBoxHtml() {
       document.getElementById("favCount").textContent = favs.length;
       document.getElementById("cachedCount").textContent = (state.cached || []).length;
       document.getElementById("storageBadge").textContent = state.kvConnected ? "Server KV Synced" : "Browser LocalStorage";
+      document.getElementById("xtreamHostLabel").textContent = location.host;
+      document.getElementById("xtreamUserInput").value = state.xtream?.username || "febcinebox";
+      document.getElementById("xtreamPassInput").value = state.xtream?.password || "123456";
     }
 
     document.getElementById("brandHomeBtn").onclick = () => {
