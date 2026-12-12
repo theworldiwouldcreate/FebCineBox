@@ -1,8 +1,6 @@
 /**
  * FebCineBox — Standalone ShowBox/FebBox Host & Player Web App
- * Includes Series Detail Page with Season & Episode Thumbnails, Live Resolve Status,
- * World Edit (Name + Color, Cookie Protected with Password Dots), Contrast-Safe Accents,
- * and Cloudflare KV Server Sync.
+ * Horizontal Season Strip + Flexible FebBox Folder Matching + Detailed Stream Diagnostics
  */
 
 const TMDB_API_KEY = "307b7b8ef035c6aa336900aef4e203bd";
@@ -153,9 +151,17 @@ async function extractFebBoxShare(showboxId, mediaType, seasonNum, episodeNum, u
     if (mediaType === "movie") {
       fids = listRes.data.file_list;
     } else {
-      const seasonFolder = listRes.data.file_list.find(
-        (f) => f.file_name && f.file_name.toLowerCase().trim() === `season ${seasonNum}`
-      );
+      const sPad = String(seasonNum).padStart(2, "0");
+      const seasonFolder = listRes.data.file_list.find((f) => {
+        const n = String(f.file_name || "").toLowerCase().trim();
+        return (
+          n === `season ${seasonNum}` ||
+          n === `season ${sPad}` ||
+          n === `s${sPad}` ||
+          n === `s${seasonNum}` ||
+          n.includes(`season ${seasonNum}`)
+        );
+      });
       if (!seasonFolder) return [];
 
       const seasonRes = await fetch(
@@ -165,12 +171,13 @@ async function extractFebBoxShare(showboxId, mediaType, seasonNum, episodeNum, u
 
       if (!seasonRes || seasonRes.code !== 1 || !seasonRes.data?.file_list) return [];
 
-      const sPad = String(seasonNum).padStart(2, "0");
       const ePad = String(episodeNum).padStart(2, "0");
+      const epRe = new RegExp(`(?:^|[^a-z0-9])s0?${seasonNum}e0?${episodeNum}(?:[^0-9]|$)`, "i");
       fids = seasonRes.data.file_list.filter(
         (f) =>
           f.file_name &&
-          (f.file_name.toLowerCase().includes(`s${sPad}e${ePad}`) ||
+          (epRe.test(f.file_name) ||
+            f.file_name.toLowerCase().includes(`s${sPad}e${ePad}`) ||
             f.file_name.toLowerCase().includes(`s${seasonNum}e${episodeNum}`))
       );
     }
@@ -223,7 +230,7 @@ async function getShowboxStreams(tmdbId, mediaType, seasonNum, episodeNum, rawUi
 
   let streams = [];
   let showboxId = null;
-  let lastError = "";
+  const diagnostics = [];
 
   const apiBase = (env && env.SHOWBOX_API_BASE) || DEFAULT_API_BASE;
   const proxyUrl =
@@ -234,8 +241,8 @@ async function getShowboxStreams(tmdbId, mediaType, seasonNum, episodeNum, rawUi
   try {
     const res = await fetch(proxyUrl, { headers: WORKING_HEADERS });
     if (res.ok) {
-      const data = await res.json();
-      showboxId = data.id || data.mid || data.data?.id || data.data?.mid || null;
+      const data = await res.json().catch(() => null);
+      showboxId = data?.id || data?.mid || data?.data?.id || data?.data?.mid || null;
       if (data?.success && Array.isArray(data.versions)) {
         data.versions.forEach((ver, idx) => {
           (ver.links || []).forEach((lnk) => {
@@ -250,19 +257,22 @@ async function getShowboxStreams(tmdbId, mediaType, seasonNum, episodeNum, rawUi
             });
           });
         });
-      } else if (data?.message || data?.error) {
-        lastError = data.message || data.error;
+      } else {
+        diagnostics.push(`Proxy payload: ${data?.message || data?.error || "no versions"}`);
       }
     } else {
-      lastError = `Upstream proxy returned HTTP ${res.status}`;
+      diagnostics.push(`Proxy HTTP ${res.status}`);
     }
   } catch (e) {
-    lastError = e.message || "Proxy fetch failed";
+    diagnostics.push(`Proxy error: ${e.message}`);
   }
 
   if (showboxId) {
     const direct = await extractFebBoxShare(showboxId, mediaType, seasonNum, episodeNum, uiToken);
     if (direct.length) streams = streams.concat(direct);
+    else diagnostics.push(`mid=${showboxId} share empty/no match`);
+  } else {
+    diagnostics.push("no mid/id from proxy");
   }
 
   const order = { ORG: 7, "4K": 6, "1440p": 5, "1080p": 4, "720p": 3, "480p": 2, "360p": 1, "240p": 0, Unknown: -1 };
@@ -271,7 +281,10 @@ async function getShowboxStreams(tmdbId, mediaType, seasonNum, episodeNum, rawUi
   return {
     streams,
     mediaInfo,
-    error: streams.length === 0 ? lastError || `No stream links returned for "${mediaInfo.title}".` : "",
+    error:
+      streams.length === 0
+        ? `No links for "${mediaInfo.title}" (${diagnostics.join(" · ")})`
+        : "",
   };
 }
 
@@ -459,7 +472,6 @@ export default {
       return jsonResponse({ ok: true, ...state, cached, kvConnected: Boolean(kv) });
     }
 
-    // Edit ONLY name & color (and optionally formatter) — never exposes cookie
     if (path === "/api/cookies/meta" && request.method === "PATCH") {
       const { cookieId, name, color } = await request.json();
       const state = await getAppState(kv);
@@ -528,15 +540,13 @@ export default {
         .map((s) => ({
           seasonNumber: Number(s.season_number),
           name: s.name || `Season ${s.season_number}`,
-          poster: s.poster_path ? `https://image.tmdb.org/t/p/w342${s.poster_path}` : "",
+          poster: s.poster_path ? `https://image.tmdb.org/t/p/w185${s.poster_path}` : "",
           episodeCount: Number(s.episode_count) || 0,
-          overview: s.overview || "",
         }));
       return jsonResponse({
         tmdbId: tvMatch[1],
         title: d.name || "Series",
         overview: d.overview || "",
-        backdrop: d.backdrop_path ? `https://image.tmdb.org/t/p/w780${d.backdrop_path}` : "",
         seasons,
       });
     }
@@ -634,12 +644,6 @@ export default {
       return await proxySubtitleAsVtt(subUrl);
     }
 
-    if (path === "/api/cache/item" && request.method === "DELETE") {
-      const key = url.searchParams.get("key");
-      if (kv && key) await kv.delete(key);
-      return jsonResponse({ ok: true });
-    }
-
     return new Response(renderFebCineBoxHtml(), {
       headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
     });
@@ -721,7 +725,7 @@ function renderFebCineBoxHtml() {
     .status-banner {
       margin-bottom: 12px; padding: 9px 12px; border-radius: var(--radius-sm);
       border: 1.5px solid var(--border); background: var(--surface); box-shadow: var(--shadow-sm);
-      font-size: 0.78rem; font-weight: 700; display: none;
+      font-size: 0.78rem; font-weight: 700; display: none; word-break: break-word;
     }
     .status-banner.show { display: block; }
     .status-banner.loading { background: var(--world-soft); }
@@ -750,20 +754,23 @@ function renderFebCineBoxHtml() {
     .title { font-weight: 800; font-size: 0.82rem; line-height: 1.25; }
     .meta { font-family: 'JetBrains Mono', monospace; font-size: 0.68rem; color: var(--muted); }
 
-    /* Series Detail View (Season Posters + Episode Thumbnails) */
+    /* Horizontal Scrollable Compact Seasons Strip */
     .detail-page {
       background: var(--surface); border: 1.5px solid var(--border); border-radius: var(--radius);
       box-shadow: var(--shadow); padding: 14px; margin-bottom: 16px;
     }
     .season-cards {
-      display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 10px; margin: 10px 0 14px;
+      display: flex; flex-direction: row; gap: 8px; overflow-x: auto;
+      padding: 8px 2px 12px; scrollbar-width: thin;
     }
     .season-card {
+      flex: 0 0 92px; width: 92px;
       border: 1.5px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-alt);
       overflow: hidden; cursor: pointer; text-align: left; color: var(--text);
     }
     .season-card.active { outline: 2.5px solid var(--world-color); background: var(--world-soft); }
-    .season-card img { width: 100%; aspect-ratio: 2/3; object-fit: cover; display: block; }
+    .season-card img { width: 100%; height: 118px; object-fit: cover; display: block; }
+
     .ep-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
     .ep-card {
       border: 1.5px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-alt);
@@ -850,7 +857,6 @@ function renderFebCineBoxHtml() {
         <div class="grid" id="catalogGrid"></div>
       </div>
 
-      <!-- Dedicated Series Detail Page -->
       <div id="seriesDetailView" class="detail-page" style="display:none;"></div>
     </section>
 
@@ -886,7 +892,6 @@ function renderFebCineBoxHtml() {
     <button class="nav-b" data-tab="cached">Cached (<span id="cachedCount">0</span>)</button>
   </nav>
 
-  <!-- Worlds Modal (Add with Password Dots + Edit Name & Color Only) -->
   <div class="modal-bg" id="worldsModal">
     <div class="modal">
       <div class="row-top">
@@ -922,7 +927,6 @@ function renderFebCineBoxHtml() {
     </div>
   </div>
 
-  <!-- Per-World Favorites Modal -->
   <div class="modal-bg" id="favsModal">
     <div class="modal">
       <div class="row-top">
@@ -1092,7 +1096,6 @@ function renderFebCineBoxHtml() {
       });
     }
 
-    // Dedicated Series Detail Page with Season Posters & Episode Thumbnails
     async function openSeriesDetailPage(item) {
       document.getElementById("catalogView").style.display = "none";
       const detail = document.getElementById("seriesDetailView");
@@ -1103,7 +1106,6 @@ function renderFebCineBoxHtml() {
       activeSeriesDetail = {
         ...item,
         overview: data.overview || item.overview || "",
-        backdrop: data.backdrop || item.backdrop || "",
         seasons: data.seasons || []
       };
 
@@ -1119,8 +1121,8 @@ function renderFebCineBoxHtml() {
       const seasonCardsHtml = activeSeriesDetail.seasons.map(s => \`
         <button class="season-card \${s.seasonNumber === seasonNumber ? "active" : ""}" onclick="renderSeriesDetail(\${s.seasonNumber})">
           \${s.poster ? \`<img src="\${s.poster}" loading="lazy">\` : ""}
-          <div style="padding:6px; font-weight:800; font-size:0.75rem;">\${s.name}</div>
-          <div class="meta" style="padding:0 6px 6px;">\${s.episodeCount} eps</div>
+          <div style="padding:5px; font-weight:800; font-size:0.72rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">\${s.name}</div>
+          <div class="meta" style="padding:0 5px 5px;">\${s.episodeCount} eps</div>
         </button>
       \`).join("");
 
@@ -1129,7 +1131,6 @@ function renderFebCineBoxHtml() {
           \${ep.still ? \`<img class="ep-still" src="\${ep.still}" loading="lazy">\` : ""}
           <div style="padding:8px; display:flex; flex-direction:column; gap:6px; flex:1;">
             <div style="font-weight:800; font-size:0.8rem;">E\${String(ep.episodeNumber).padStart(2, "0")} · \${ep.name}</div>
-            <div class="meta" style="display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;">\${ep.overview || ""}</div>
             <button class="btn btn-sm btn-accent" style="margin-top:auto;" onclick="resolveAndPlay({ tmdbId: '\${activeSeriesDetail.tmdbId}', mediaType: 'series', season: \${seasonNumber}, episode: \${ep.episodeNumber}, title: '\${activeSeriesDetail.title.replace(/'/g, "")}', poster: '\${activeSeriesDetail.poster || ""}' })">Host & Play</button>
           </div>
         </div>
@@ -1140,11 +1141,11 @@ function renderFebCineBoxHtml() {
           <button class="btn btn-sm" onclick="backToCatalog()">← Back to Catalog</button>
           <span class="meta">Series Detail</span>
         </div>
-        <h2 style="font-size:1.15rem; font-weight:800; margin-bottom:6px;">\${activeSeriesDetail.title}</h2>
-        <p style="font-size:0.8rem; color:var(--muted); margin-bottom:12px;">\${activeSeriesDetail.overview}</p>
-        <strong style="font-size:0.84rem;">Seasons</strong>
+        <h2 style="font-size:1.12rem; font-weight:800; margin-bottom:4px;">\${activeSeriesDetail.title}</h2>
+        <p style="font-size:0.78rem; color:var(--muted); margin-bottom:10px;">\${activeSeriesDetail.overview}</p>
+        <strong style="font-size:0.82rem;">Seasons (Scroll horizontally)</strong>
         <div class="season-cards">\${seasonCardsHtml}</div>
-        <strong style="font-size:0.84rem;">Episodes (Season \${seasonNumber})</strong>
+        <strong style="font-size:0.82rem;">Episodes (Season \${seasonNumber})</strong>
         <div class="ep-grid" style="margin-top:8px;">\${epCardsHtml}</div>
       \`;
     }
@@ -1172,11 +1173,11 @@ function renderFebCineBoxHtml() {
         const data = await res.json();
 
         if (!data.ok || !data.record?.links?.length) {
-          setBanner(\`Failed: \${data.error || "No links returned for " + targetLabel}\`, "error");
+          setBanner(data.error || \`No links returned for \${targetLabel}\`, "error");
           return;
         }
 
-        setBanner(\`Resolved \${data.record.links.length} quality link(s) for "\${targetLabel}". Loading subtitles & player...\`, "ok");
+        setBanner(\`Resolved \${data.record.links.length} quality link(s) for "\${targetLabel}". Opening player...\`, "ok");
 
         const extRes = await fetch(\`/api/tmdb/external?type=\${payload.mediaType}&tmdbId=\${payload.tmdbId}\`)
           .then(r => r.json()).catch(() => ({ imdbId: "" }));
