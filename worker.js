@@ -1,7 +1,12 @@
 /**
  * FebCineBox — Full Single-File Cloudflare Worker
- * Exact showbox.js engine preserved + Single-Login Xtream Codes API (/player_api.php, /movie/..., /series/...)
- * + Configurable Xtream Username & Password stored in KV + Copy Server Link UI.
+ * Includes:
+ * - Exact showbox.js engine + compact ORG < (720p & 1080p) rule
+ * - Cache-only workflow (no auto-play on catch; play from Catch tab)
+ * - Bulk Season Episode Range Caching (From Ep -> To Ep) with 4.5s delay between episodes
+ * - Per-catch Quality Mode selector (Standard 720p HLS vs High Quality 1080p)
+ * - Xtream Codes API (/player_api.php) with quality-separated series so 720p & 1080p both show
+ * - Masked Xtream credentials after Save with Copy Server / Copy User / Copy Pass buttons
  */
 
 const TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
@@ -172,7 +177,7 @@ function decryptTripleDesCbcPkcs7(base64Cipher, keyStr, ivStr) {
 }
 
 // ============================================================================
-// SHOWBOX.JS ENGINE FUNCTIONS (UNCHANGED)
+// SHOWBOX.JS ENGINE FUNCTIONS (UNCHANGED CORE + COMPACT ORG < 720P & 1080P)
 // ============================================================================
 export function resolveUiToken(rawInput = "") {
   const rawToken = String(rawInput || "").trim().replace(/^ui=/i, "");
@@ -719,12 +724,18 @@ function isCamOrJunk(stream) {
   return /\b(CAM|HDCAM|TS|TELESYNC|TC|SCR|SCREENER|SAMPLE)\b/.test(hay);
 }
 
+/**
+ * Stream Selection Rules:
+ * - If an ORG link is smaller in size than BOTH 720p and 1080p links, cache ONLY that ORG link.
+ * - For series episodes:
+ *   - Default (prefer1080pSeries = false): favors 720p HLS (with 1080p HLS fallback).
+ *   - High Quality mode (prefer1080pSeries = true): caches 1080p HLS/clean + 720p HLS.
+ */
 export function selectStreamsForCache(allStreams, mediaType = "movie", opts = {}) {
   if (!Array.isArray(allStreams) || allStreams.length === 0) return [];
 
   const ttlMinutes = Number(opts.ttlMinutes) || 60;
   const isShortWindow = ttlMinutes <= 120;
-  const allowCompactOrg = opts.allowCompactOrg !== undefined ? Boolean(opts.allowCompactOrg) : isShortWindow;
   const prefer1080pSeries = Boolean(opts.prefer1080pSeries);
   const maxCapGB = Number(opts.maxCacheGB) > 0 ? Number(opts.maxCacheGB) : 8;
 
@@ -732,35 +743,48 @@ export function selectStreamsForCache(allStreams, mediaType = "movie", opts = {}
   if (valid.length === 0) return [];
 
   const bySizeAsc = (a, b) => (parseSizeGB(a) ?? 999) - (parseSizeGB(b) ?? 999);
+
+  const hls720 = valid.find((s) => getQualityLabel(s) === "720P" && isHlsStream(s));
+  const any720 = valid.filter((s) => getQualityLabel(s) === "720P").sort(bySizeAsc)[0];
+  const chosen720 = hls720 || any720 || null;
+
+  const hls1080 = valid.find((s) => getQualityLabel(s) === "1080P" && isHlsStream(s));
+  const any1080 = valid
+    .filter((s) => getQualityLabel(s) === "1080P" && (parseSizeGB(s) ?? 4) <= maxCapGB)
+    .sort(bySizeAsc)[0];
+  const chosen1080 = hls1080 || any1080 || null;
+
+  // Rule: If an ORG link is smaller than BOTH 720p and 1080p links, cache ONLY the ORG link
+  const smallestOrg = valid
+    .filter((s) => getQualityLabel(s) === "ORG")
+    .sort(bySizeAsc)[0];
+  if (smallestOrg) {
+    const orgGb = parseSizeGB(smallestOrg);
+    const gb720 = chosen720 ? parseSizeGB(chosen720) : null;
+    const gb1080 = chosen1080 ? parseSizeGB(chosen1080) : null;
+    if (
+      orgGb !== null &&
+      orgGb > 0 &&
+      (gb720 === null || orgGb < gb720) &&
+      (gb1080 === null || orgGb < gb1080)
+    ) {
+      return [smallestOrg];
+    }
+  }
+
   const picks = [];
   const addUnique = (s) => {
     if (s && !picks.some((x) => x.url === s.url)) picks.push(s);
   };
 
   if (mediaType === "series") {
-    const compactOrgMaxGB = 0.5;
-    if (isShortWindow && allowCompactOrg) {
-      const compactOrg = valid
-        .filter((s) => {
-          if (getQualityLabel(s) !== "ORG") return false;
-          const gb = parseSizeGB(s);
-          return gb !== null && gb > 0 && gb <= compactOrgMaxGB;
-        })
-        .sort(bySizeAsc)[0];
-      addUnique(compactOrg);
-    }
-
-    const hls720 = valid.find((s) => getQualityLabel(s) === "720P" && isHlsStream(s));
-    const any720 = valid.filter((s) => getQualityLabel(s) === "720P").sort(bySizeAsc)[0];
-    const hls1080 = valid.find((s) => getQualityLabel(s) === "1080P" && isHlsStream(s));
-    const any1080 = valid.filter((s) => getQualityLabel(s) === "1080P").sort(bySizeAsc)[0];
-
     if (prefer1080pSeries) {
-      addUnique(hls1080 || any1080);
-      addUnique(hls720 || any720);
+      addUnique(chosen1080);
+      addUnique(chosen720);
     } else {
-      addUnique(hls720 || any720);
-      addUnique(hls1080 || any1080);
+      // Mostly 720p HLS for series episodes unless High Quality is selected
+      addUnique(chosen720);
+      if (!chosen720) addUnique(chosen1080);
     }
 
     if (picks.length === 0) {
@@ -773,32 +797,12 @@ export function selectStreamsForCache(allStreams, mediaType = "movie", opts = {}
       addUnique(lowRes || valid[0]);
     }
 
-    return picks.slice(0, 3);
+    return picks.slice(0, 2);
   }
 
-  const compactMovieOrgMaxGB = 1.0;
-  if (isShortWindow && allowCompactOrg) {
-    const compactOrg = valid
-      .filter((s) => {
-        if (getQualityLabel(s) !== "ORG") return false;
-        const gb = parseSizeGB(s);
-        return gb !== null && gb > 0 && gb <= compactMovieOrgMaxGB;
-      })
-      .sort(bySizeAsc)[0];
-    addUnique(compactOrg);
-  }
-
-  const hls1080 = valid.find((s) => getQualityLabel(s) === "1080P" && isHlsStream(s));
-  const clean1080 = valid
-    .filter((s) => getQualityLabel(s) === "1080P" && (parseSizeGB(s) ?? 4) <= maxCapGB)
-    .sort(bySizeAsc)[0];
-  const hls720 = valid.find((s) => getQualityLabel(s) === "720P" && isHlsStream(s));
-  const clean720 = valid
-    .filter((s) => getQualityLabel(s) === "720P" && (parseSizeGB(s) ?? 3) <= maxCapGB)
-    .sort(bySizeAsc)[0];
-
-  addUnique(hls1080 || clean1080);
-  addUnique(hls720 || clean720);
+  // Movie selection: 1080p HLS + 720p HLS
+  addUnique(chosen1080);
+  addUnique(chosen720);
 
   if (picks.length === 0) {
     const fallback = valid
@@ -807,7 +811,7 @@ export function selectStreamsForCache(allStreams, mediaType = "movie", opts = {}
     addUnique(fallback || valid[0]);
   }
 
-  return picks.slice(0, 4);
+  return picks.slice(0, 3);
 }
 
 // ============================================================================
@@ -881,9 +885,6 @@ function formatDurationHMS(sec = 1500) {
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
-// Resolves Xtream username/password:
-// - Universal username -> active Cookie World
-// - Or vault name/ID -> specific Cookie World if used later
 function authenticateXtream(state, username, password) {
   const u = String(username || "").trim();
   const p = String(password || "").trim();
@@ -899,7 +900,8 @@ function authenticateXtream(state, username, password) {
   return specificVault || null;
 }
 
-// Flatten caught records into Xtream VOD Movies & Series Episodes (with 720p & 1080p entries)
+// Separate Xtream Series per quality tier (e.g., "Gravity Falls [720p]" and "Gravity Falls [1080p]")
+// so Xtream clients never collapse or drop qualities due to identical episode_num values.
 function buildXtreamCatalog(cachedItems) {
   const vodStreams = [];
   const seriesMap = new Map();
@@ -907,12 +909,10 @@ function buildXtreamCatalog(cachedItems) {
 
   for (const item of cachedItems) {
     const links = Array.isArray(item.links) ? item.links : [];
-    const ext = detectExtension(links[0]?.url || "");
     const minsLeft = Math.max(1, Math.ceil(((item.expiresAt || Date.now()) - Date.now()) / 60000));
     const durSec = Math.max(60, Number(item.durationSec) || 1500);
 
     if (item.type === "movie") {
-      // Create an entry for each caught quality (e.g., 1080p & 720p)
       links.forEach((lnk, idx) => {
         const streamId = numericIdFromString(`${item.key}:m:${idx}`);
         const qExt = detectExtension(lnk.url);
@@ -936,35 +936,38 @@ function buildXtreamCatalog(cachedItems) {
         });
       });
     } else {
-      const seriesId = numericIdFromString(`series:${item.tmdbId || item.label}`);
       const baseTitle = item.label.replace(/\s+S\d+E\d+.*$/i, "").trim() || item.label;
-
-      if (!seriesMap.has(seriesId)) {
-        seriesMap.set(seriesId, {
-          series_id: seriesId,
-          name: baseTitle,
-          cover: item.poster || "",
-          plot: item.overview || "",
-          cast: "",
-          director: "",
-          genre: "Caught Series",
-          releaseDate: "",
-          last_modified: String(Math.floor((item.updatedAt || Date.now()) / 1000)),
-          rating: "8.5",
-          rating_5based: 4.3,
-          backdrop_path: item.poster ? [item.poster] : [],
-          youtube_trailer: "",
-          episode_run_time: String(Math.round(durSec / 60)),
-          category_id: "2",
-          episodesBySeason: {},
-        });
-      }
-
-      const sEntry = seriesMap.get(seriesId);
       const sNum = String(item.season || 1);
-      if (!sEntry.episodesBySeason[sNum]) sEntry.episodesBySeason[sNum] = [];
 
       links.forEach((lnk, idx) => {
+        const qTag = lnk.quality || "720p";
+        const seriesKey = `series:${item.tmdbId || baseTitle}:${qTag}`;
+        const seriesId = numericIdFromString(seriesKey);
+
+        if (!seriesMap.has(seriesId)) {
+          seriesMap.set(seriesId, {
+            series_id: seriesId,
+            name: `${baseTitle} [${qTag}]`,
+            cover: item.poster || "",
+            plot: item.overview || "",
+            cast: "",
+            director: "",
+            genre: `Caught Series (${qTag})`,
+            releaseDate: "",
+            last_modified: String(Math.floor((item.updatedAt || Date.now()) / 1000)),
+            rating: "8.5",
+            rating_5based: 4.3,
+            backdrop_path: item.poster ? [item.poster] : [],
+            youtube_trailer: "",
+            episode_run_time: String(Math.round(durSec / 60)),
+            category_id: "2",
+            episodesBySeason: {},
+          });
+        }
+
+        const sEntry = seriesMap.get(seriesId);
+        if (!sEntry.episodesBySeason[sNum]) sEntry.episodesBySeason[sNum] = [];
+
         const epId = numericIdFromString(`${item.key}:e:${idx}`);
         const qExt = detectExtension(lnk.url);
         streamLookup.set(String(epId), { url: lnk.url, ext: qExt, item, link: lnk });
@@ -972,7 +975,7 @@ function buildXtreamCatalog(cachedItems) {
         sEntry.episodesBySeason[sNum].push({
           id: String(epId),
           episode_num: Number(item.episode) || 1,
-          title: `${item.label} [${lnk.quality} · ${lnk.size} · ${minsLeft}m]`,
+          title: `${item.label} [${qTag} · ${lnk.size} · ${minsLeft}m]`,
           container_extension: qExt,
           info: {
             movie_image: item.poster || "",
@@ -988,6 +991,12 @@ function buildXtreamCatalog(cachedItems) {
           direct_source: lnk.url,
         });
       });
+    }
+  }
+
+  for (const sEntry of seriesMap.values()) {
+    for (const sKey of Object.keys(sEntry.episodesBySeason)) {
+      sEntry.episodesBySeason[sKey].sort((a, b) => a.episode_num - b.episode_num);
     }
   }
 
@@ -1361,6 +1370,7 @@ export default {
       return jsonResponse({ imdbId: ext.imdbId || "" });
     }
 
+    // Catch-only endpoint (no auto-play; supports prefer1080pSeries & compact ORG rule)
     if (path === "/api/engine/catch" && request.method === "POST") {
       const body = await request.json();
       const {
@@ -1371,6 +1381,7 @@ export default {
         cookieId,
         poster = "",
         ttlMinutes = 60,
+        prefer1080pSeries = false,
         ossGroup = null,
       } = body;
 
@@ -1410,7 +1421,10 @@ export default {
         );
       }
 
-      const picked = selectStreamsForCache(streams, mediaType, { ttlMinutes: mins });
+      const picked = selectStreamsForCache(streams, mediaType, {
+        ttlMinutes: mins,
+        prefer1080pSeries: Boolean(prefer1080pSeries),
+      });
       const finalStreams = picked.length > 0 ? picked : streams;
       const topSubs = await fetchOpenSubtitlesV3(
         ext.imdbId || "",
@@ -1615,6 +1629,10 @@ function renderFebCineBoxHtml() {
       background: var(--surface); border: 1.5px solid var(--border); border-radius: var(--radius);
       box-shadow: var(--shadow); padding: 12px; margin-bottom: 14px;
     }
+    .bulk-box {
+      border: 1.5px solid var(--border); border-radius: var(--radius-sm);
+      background: var(--world-soft); padding: 10px; margin: 10px 0 12px;
+    }
     .season-cards {
       display: flex; flex-direction: row; gap: 8px; overflow-x: auto;
       padding: 8px 2px 12px; scrollbar-width: thin;
@@ -1698,16 +1716,25 @@ function renderFebCineBoxHtml() {
           <button class="btn btn-accent" id="searchBtn">Search</button>
         </div>
 
-        <div style="display:flex; gap:8px; align-items:center; margin-bottom:10px; flex-wrap:wrap;">
-          <strong style="font-size:0.75rem;">Initial Catch TTL:</strong>
-          <select id="defaultTtlSelect" class="input" style="max-width:170px; padding:5px 8px; font-size:0.76rem;">
-            <option value="20">20 minutes</option>
-            <option value="60" selected>1 hour (60m)</option>
-            <option value="120">2 hours (120m)</option>
-            <option value="180">3 hours (180m)</option>
-            <option value="360">6 hours</option>
-            <option value="1440">24 hours</option>
-          </select>
+        <div style="display:flex; gap:10px; align-items:center; margin-bottom:10px; flex-wrap:wrap;">
+          <div style="display:flex; gap:6px; align-items:center;">
+            <strong style="font-size:0.75rem;">Catch TTL:</strong>
+            <select id="defaultTtlSelect" class="input" style="max-width:155px; padding:5px 8px; font-size:0.75rem;">
+              <option value="20">20 minutes</option>
+              <option value="60" selected>1 hour (60m)</option>
+              <option value="120">2 hours (120m)</option>
+              <option value="180">3 hours (180m)</option>
+              <option value="360">6 hours</option>
+              <option value="1440">24 hours</option>
+            </select>
+          </div>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <strong style="font-size:0.75rem;">Episode Quality:</strong>
+            <select id="epQualityModeSelect" class="input" style="max-width:185px; padding:5px 8px; font-size:0.75rem;">
+              <option value="standard" selected>Standard (720p HLS)</option>
+              <option value="hq">High Quality (1080p)</option>
+            </select>
+          </div>
         </div>
 
         <div class="strip" id="catStrip" style="margin-bottom:10px;">
@@ -1734,7 +1761,7 @@ function renderFebCineBoxHtml() {
         <div style="margin-top:8px; display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
           <div>
             <div id="playerTitle" style="font-weight:800;">No stream loaded</div>
-            <div id="playerMeta" class="meta">Catch a title or play from Catch</div>
+            <div id="playerMeta" class="meta">Catch a title first, then play from Catch</div>
           </div>
           <a id="extPlayerBtn" class="btn btn-sm btn-accent" href="#" target="_blank">External MKV Player</a>
         </div>
@@ -1749,22 +1776,25 @@ function renderFebCineBoxHtml() {
     </section>
 
     <section id="tabCached" style="display:none;">
-      <!-- XTREAM CODES TV SETUP BOX (SINGLE SERVER LINK + EDITABLE USERNAME/PASSWORD) -->
+      <!-- XTREAM CODES TV SETUP BOX (HIDDEN CREDENTIALS AFTER SAVE + ONE-TAP COPY) -->
       <div class="catch-card" style="background:var(--world-soft);">
         <div class="row-top" style="margin-bottom:6px;">
           <strong style="font-size:0.86rem;">Xtream TV Server (Movies & Series VOD)</strong>
-          <button class="btn btn-sm btn-accent" id="copyXtreamServerBtn">Copy Xtream Server</button>
+          <div style="display:flex; gap:5px; flex-wrap:wrap;">
+            <button class="btn btn-sm btn-accent" id="copyXtreamServerBtn">Copy Server</button>
+            <button class="btn btn-sm" id="copyXtreamUserBtn">Copy User</button>
+            <button class="btn btn-sm" id="copyXtreamPassBtn">Copy Pass</button>
+            <button class="btn btn-sm" id="editXtreamToggleBtn">Edit</button>
+          </div>
         </div>
-        <div class="meta" style="margin-bottom:8px;">
-          Server address (Use HTTPS ON): <strong id="xtreamHostLabel"></strong>
+        <div class="meta">
+          Server (HTTPS ON): <strong id="xtreamHostLabel"></strong> · Login: <strong>•••••••• / ••••••••</strong>
         </div>
-        <div style="display:grid; grid-template-columns:1fr 1fr auto; gap:6px; align-items:center;">
+
+        <div id="xtreamEditForm" style="display:none; margin-top:8px; grid-template-columns:1fr 1fr auto; gap:6px; align-items:center;">
           <input class="input" id="xtreamUserInput" placeholder="Username" style="padding:6px 8px; font-size:0.76rem;" />
-          <input class="input" id="xtreamPassInput" placeholder="Password" style="padding:6px 8px; font-size:0.76rem;" />
+          <input class="input" type="password" id="xtreamPassInput" placeholder="Password" style="padding:6px 8px; font-size:0.76rem;" />
           <button class="btn btn-sm btn-accent" id="saveXtreamBtn">Save</button>
-        </div>
-        <div class="meta" style="margin-top:6px;">
-          Follows your active Cookie World automatically (or use a vault name as Username later).
         </div>
       </div>
 
@@ -1841,9 +1871,11 @@ function renderFebCineBoxHtml() {
     let shakaPlayer = null;
     let inspectedFavWorld = null;
     let editingWorldId = null;
+    let bulkStopFlag = false;
 
     const getWorld = () => state.cookies.find(c => c.id === state.activeCookieId) || state.cookies[0];
     const closeModal = (id) => document.getElementById(id).classList.remove("open");
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
     function setBanner(msg, mode = "loading") {
       const el = document.getElementById("statusBanner");
@@ -1852,14 +1884,26 @@ function renderFebCineBoxHtml() {
       el.textContent = msg;
     }
 
-    // Copy Xtream Server Address (hostname for Use HTTPS ON)
-    document.getElementById("copyXtreamServerBtn").onclick = async () => {
-      const serverAddr = location.host;
+    async function copyText(val, label) {
       try {
-        await navigator.clipboard.writeText(serverAddr);
-        setBanner(\`Copied Xtream Server Address: \${serverAddr}\`, "ok");
+        await navigator.clipboard.writeText(val);
+        setBanner(\`Copied \${label} to clipboard.\`, "ok");
       } catch {
-        prompt("Copy Xtream Server Address:", serverAddr);
+        prompt(\`Copy \${label}:\`, val);
+      }
+    }
+
+    document.getElementById("copyXtreamServerBtn").onclick = () => copyText(location.host, "Xtream Server Address");
+    document.getElementById("copyXtreamUserBtn").onclick = () => copyText(state.xtream?.username || "febcinebox", "Xtream Username");
+    document.getElementById("copyXtreamPassBtn").onclick = () => copyText(state.xtream?.password || "123456", "Xtream Password");
+
+    document.getElementById("editXtreamToggleBtn").onclick = () => {
+      const form = document.getElementById("xtreamEditForm");
+      const isOpen = form.style.display === "grid";
+      form.style.display = isOpen ? "none" : "grid";
+      if (!isOpen) {
+        document.getElementById("xtreamUserInput").value = state.xtream?.username || "febcinebox";
+        document.getElementById("xtreamPassInput").value = state.xtream?.password || "123456";
       }
     };
 
@@ -1879,7 +1923,11 @@ function renderFebCineBoxHtml() {
       if (res?.ok) {
         state.xtream = res.xtream;
         localStorage.setItem("fcb_local_state", JSON.stringify(state));
-        setBanner(\`Saved Xtream Login (\${username} / \${password})\`, "ok");
+        // Hide credentials immediately on Save
+        document.getElementById("xtreamUserInput").value = "";
+        document.getElementById("xtreamPassInput").value = "";
+        document.getElementById("xtreamEditForm").style.display = "none";
+        setBanner("Saved Xtream Login (hidden). Use Copy User / Copy Pass to paste on TV.", "ok");
       }
     };
 
@@ -1907,8 +1955,6 @@ function renderFebCineBoxHtml() {
       document.getElementById("cachedCount").textContent = (state.cached || []).length;
       document.getElementById("storageBadge").textContent = state.kvConnected ? "Server KV Synced" : "Browser LocalStorage";
       document.getElementById("xtreamHostLabel").textContent = location.host;
-      document.getElementById("xtreamUserInput").value = state.xtream?.username || "febcinebox";
-      document.getElementById("xtreamPassInput").value = state.xtream?.password || "123456";
     }
 
     document.getElementById("brandHomeBtn").onclick = () => {
@@ -2026,13 +2072,13 @@ function renderFebCineBoxHtml() {
           <div class="card-b">
             <div class="meta">\${item.mediaType.toUpperCase()} · \${item.year} · ★ \${item.rating}</div>
             <div class="title">\${item.title}</div>
-            <button class="btn btn-sm btn-accent" style="margin-top:auto;">\${item.mediaType === "series" ? "Open Series" : "Catch & Play"}</button>
+            <button class="btn btn-sm btn-accent" style="margin-top:auto;">\${item.mediaType === "series" ? "Open Series" : "Catch Movie"}</button>
           </div>
         \`;
         card.querySelector(".star-btn").onclick = () => toggleFav(item);
         card.querySelector(".btn-accent").onclick = () => {
           if (item.mediaType === "series") openSeriesDetailPage(item);
-          else catchAndPlay({ tmdbId: item.tmdbId, mediaType: "movie", title: item.title, poster: item.poster });
+          else catchOnly({ tmdbId: item.tmdbId, mediaType: "movie", title: item.title, poster: item.poster });
         };
         grid.appendChild(card);
       });
@@ -2059,6 +2105,7 @@ function renderFebCineBoxHtml() {
       const detail = document.getElementById("seriesDetailView");
       const epRes = await (await fetch(\`/api/tmdb/tv/\${activeSeriesDetail.tmdbId}/season/\${seasonNumber}\`)).json();
       const episodes = epRes.episodes || [];
+      const maxEp = episodes.length || 1;
 
       const seasonCardsHtml = activeSeriesDetail.seasons.map(s => \`
         <button class="season-card \${s.seasonNumber === seasonNumber ? "active" : ""}" onclick="renderSeriesDetail(\${s.seasonNumber})">
@@ -2068,12 +2115,17 @@ function renderFebCineBoxHtml() {
         </button>
       \`).join("");
 
+      const epOptions = episodes.map(ep => \`<option value="\${ep.episodeNumber}">E\${String(ep.episodeNumber).padStart(2, "0")}</option>\`).join("");
+
       const epCardsHtml = episodes.map(ep => \`
         <div class="ep-card">
           \${ep.still ? \`<img class="ep-still" src="\${ep.still}" loading="lazy">\` : ""}
           <div style="padding:8px; display:flex; flex-direction:column; gap:6px; flex:1;">
             <div style="font-weight:800; font-size:0.8rem;">E\${String(ep.episodeNumber).padStart(2, "0")} · \${ep.name}</div>
-            <button class="btn btn-sm btn-accent" style="margin-top:auto;" onclick="catchAndPlay({ tmdbId: '\${activeSeriesDetail.tmdbId}', mediaType: 'series', season: \${seasonNumber}, episode: \${ep.episodeNumber}, title: '\${activeSeriesDetail.title.replace(/'/g, "")}', poster: '\${activeSeriesDetail.poster || ""}' })">Catch & Play</button>
+            <div style="display:flex; gap:5px; margin-top:auto;">
+              <button class="btn btn-sm btn-accent" style="flex:1;" onclick="catchOnly({ tmdbId: '\${activeSeriesDetail.tmdbId}', mediaType: 'series', season: \${seasonNumber}, episode: \${ep.episodeNumber}, title: '\${activeSeriesDetail.title.replace(/'/g, "")}', poster: '\${activeSeriesDetail.poster || ""}', prefer1080pSeries: false })">Catch 720p</button>
+              <button class="btn btn-sm" onclick="catchOnly({ tmdbId: '\${activeSeriesDetail.tmdbId}', mediaType: 'series', season: \${seasonNumber}, episode: \${ep.episodeNumber}, title: '\${activeSeriesDetail.title.replace(/'/g, "")}', poster: '\${activeSeriesDetail.poster || ""}', prefer1080pSeries: true })">HQ 1080p</button>
+            </div>
           </div>
         </div>
       \`).join("");
@@ -2087,9 +2139,32 @@ function renderFebCineBoxHtml() {
         <p style="font-size:0.78rem; color:var(--muted); margin-bottom:10px;">\${activeSeriesDetail.overview}</p>
         <strong style="font-size:0.82rem;">Seasons (Scroll horizontally)</strong>
         <div class="season-cards">\${seasonCardsHtml}</div>
+
+        <!-- BULK RANGE CACHE CONTROLS WITH 4.5s DELAY -->
+        <div class="bulk-box">
+          <div class="row-top" style="margin-bottom:6px;">
+            <strong style="font-size:0.8rem;">Bulk Catch Range (4.5s gap between episodes)</strong>
+            <button class="btn btn-sm" id="stopBulkBtn" style="display:none;" onclick="bulkStopFlag = true;">Stop Bulk</button>
+          </div>
+          <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+            <span class="meta">From:</span>
+            <select id="bulkFromEp" class="input" style="max-width:85px; padding:4px 6px; font-size:0.76rem;">\${epOptions}</select>
+            <span class="meta">To:</span>
+            <select id="bulkToEp" class="input" style="max-width:85px; padding:4px 6px; font-size:0.76rem;">\${epOptions}</select>
+            <select id="bulkQualSelect" class="input" style="max-width:165px; padding:4px 6px; font-size:0.76rem;">
+              <option value="standard" selected>720p HLS (Compact ORG)</option>
+              <option value="hq">High Quality 1080p</option>
+            </select>
+            <button class="btn btn-sm btn-accent" onclick="runBulkRangeCatch(\${seasonNumber})">Catch Range</button>
+          </div>
+        </div>
+
         <strong style="font-size:0.82rem;">Episodes (Season \${seasonNumber})</strong>
         <div class="ep-grid" style="margin-top:8px;">\${epCardsHtml}</div>
       \`;
+
+      const toSel = document.getElementById("bulkToEp");
+      if (toSel && maxEp > 1) toSel.value = String(Math.min(maxEp, 5));
     }
     window.renderSeriesDetail = renderSeriesDetail;
 
@@ -2098,29 +2173,34 @@ function renderFebCineBoxHtml() {
       document.getElementById("catalogView").style.display = "block";
     };
 
-    async function catchAndPlay(payload) {
+    // Cache-only helper (NEVER jumps to Player automatically)
+    async function catchOnly(payload, silentBanner = false) {
       const w = getWorld();
       const ttlMinutes = Number(document.getElementById("defaultTtlSelect").value) || 60;
+      const globalHq = document.getElementById("epQualityModeSelect").value === "hq";
+      const prefer1080pSeries =
+        payload.prefer1080pSeries !== undefined ? Boolean(payload.prefer1080pSeries) : globalHq;
+
       const targetLabel = payload.season && payload.episode
-        ? \`\${payload.title} S\${payload.season}E\${payload.episode}\`
+        ? \`\${payload.title} S\${String(payload.season).padStart(2, "0")}E\${String(payload.episode).padStart(2, "0")}\`
         : payload.title;
 
-      setBanner(\`Catching ShowBox links for "\${targetLabel}" (\${ttlMinutes}m TTL) in \${w.name}...\`, "loading");
+      if (!silentBanner) {
+        setBanner(\`Catching "\${targetLabel}" (\${ttlMinutes}m TTL) into \${w.name}...\`, "loading");
+      }
 
       try {
         const res = await fetch("/api/engine/catch", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ...payload, cookieId: w.id, ttlMinutes })
+          body: JSON.stringify({ ...payload, cookieId: w.id, ttlMinutes, prefer1080pSeries })
         });
         const data = await res.json();
 
         if (!data.ok || !data.record?.links?.length) {
-          setBanner(data.error || \`No links returned for \${targetLabel}\`, "error");
-          return;
+          if (!silentBanner) setBanner(data.error || \`No links returned for \${targetLabel}\`, "error");
+          return false;
         }
-
-        setBanner(\`Caught \${data.record.links.length} link(s) for "\${targetLabel}". Opening player...\`, "ok");
 
         const st = await fetch("/api/state").then(r => r.json()).catch(() => null);
         if (st?.cookies?.length) {
@@ -2129,12 +2209,65 @@ function renderFebCineBoxHtml() {
         }
         applyTheme();
         renderCatchList();
-        playRecord(data.record, 0);
+
+        if (!silentBanner) {
+          const qSummary = data.record.links.map(l => \`\${l.quality} (\${l.size})\`).join(", ");
+          setBanner(\`Cached "\${targetLabel}" [\${qSummary}]. Open Catch tab to play.\`, "ok");
+        }
+        return true;
       } catch (err) {
-        setBanner(\`Request error: \${err.message}\`, "error");
+        if (!silentBanner) setBanner(\`Request error: \${err.message}\`, "error");
+        return false;
       }
     }
-    window.catchAndPlay = catchAndPlay;
+    window.catchOnly = catchOnly;
+
+    // Sequential Bulk Range Catch with 4.5s cooldown between episodes
+    async function runBulkRangeCatch(seasonNumber) {
+      const fromEp = Number(document.getElementById("bulkFromEp").value) || 1;
+      const toEp = Number(document.getElementById("bulkToEp").value) || fromEp;
+      const start = Math.min(fromEp, toEp);
+      const end = Math.max(fromEp, toEp);
+      const prefer1080pSeries = document.getElementById("bulkQualSelect").value === "hq";
+
+      bulkStopFlag = false;
+      const stopBtn = document.getElementById("stopBulkBtn");
+      if (stopBtn) stopBtn.style.display = "inline-block";
+
+      let caughtCount = 0;
+      for (let ep = start; ep <= end; ep++) {
+        if (bulkStopFlag) {
+          setBanner(\`Bulk catch stopped after \${caughtCount} episode(s).\`, "error");
+          break;
+        }
+
+        setBanner(\`Bulk Catching S\${String(seasonNumber).padStart(2, "0")}E\${String(ep).padStart(2, "0")} (\${ep - start + 1}/\${end - start + 1})...\`, "loading");
+        const ok = await catchOnly(
+          {
+            tmdbId: activeSeriesDetail.tmdbId,
+            mediaType: "series",
+            season: seasonNumber,
+            episode: ep,
+            title: activeSeriesDetail.title,
+            poster: activeSeriesDetail.poster || "",
+            prefer1080pSeries,
+          },
+          true
+        );
+        if (ok) caughtCount++;
+
+        if (ep < end && !bulkStopFlag) {
+          setBanner(\`Cached E\${String(ep).padStart(2, "0")}. Waiting 4.5s before E\${String(ep + 1).padStart(2, "0")}...\`, "loading");
+          await sleep(4500);
+        }
+      }
+
+      if (stopBtn) stopBtn.style.display = "none";
+      if (!bulkStopFlag) {
+        setBanner(\`Bulk catch complete: \${caughtCount} episode(s) cached. Go to Catch tab to play.\`, "ok");
+      }
+    }
+    window.runBulkRangeCatch = runBulkRangeCatch;
 
     async function playRecord(rec, idx = 0) {
       switchTab("player");
@@ -2299,7 +2432,7 @@ function renderFebCineBoxHtml() {
           <div class="poster">\${item.poster ? \`<img src="\${item.poster}">\` : ""}</div>
           <div class="card-b">
             <div class="title">\${item.title}</div>
-            <button class="btn btn-sm \${isCurrent ? "btn-accent" : ""}">\${isCurrent ? "Play" : "Switch to " + targetW.name + " to Play"}</button>
+            <button class="btn btn-sm \${isCurrent ? "btn-accent" : ""}">\${isCurrent ? "Catch" : "Switch to " + targetW.name}</button>
           </div>
         \`;
         card.querySelector("button").onclick = async () => {
@@ -2309,7 +2442,7 @@ function renderFebCineBoxHtml() {
           } else {
             closeModal("favsModal");
             if (item.mediaType === "series") openSeriesDetailPage(item);
-            else catchAndPlay({ tmdbId: item.tmdbId, mediaType: "movie", title: item.title, poster: item.poster });
+            else catchOnly({ tmdbId: item.tmdbId, mediaType: "movie", title: item.title, poster: item.poster });
           }
         };
         grid.appendChild(card);
