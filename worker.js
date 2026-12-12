@@ -1,7 +1,6 @@
 /**
  * FebCineBox — Full Single-File Cloudflare Worker
- * Integrates your showbox.js engine + KV cache with TTL expiry,
- * +20m to +3h extension buttons, Play, and Delete from server KV.
+ * Exact showbox.js engine preserved + dynamic .m3u playlist endpoints (/playlist/active.m3u & /playlist/:worldId.m3u)
  */
 
 const TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
@@ -167,7 +166,7 @@ function decryptTripleDesCbcPkcs7(base64Cipher, keyStr, ivStr) {
 }
 
 // ============================================================================
-// SHOWBOX.JS ENGINE FUNCTIONS
+// SHOWBOX.JS ENGINE FUNCTIONS (UNCHANGED)
 // ============================================================================
 export function resolveUiToken(rawInput = "") {
   const rawToken = String(rawInput || "").trim().replace(/^ui=/i, "");
@@ -570,8 +569,7 @@ export async function getShowboxStreams(
   episodeNum = null,
   rawUiCookie = "",
   ossGroup = null,
-  knownMediaInfo = null,
-  apiBase = DEFAULT_API_BASE
+  knownMediaInfo = null
 ) {
   const uiToken = resolveUiToken(rawUiCookie);
   if (!uiToken || !tmdbId) return { streams: [], mediaInfo: knownMediaInfo };
@@ -582,14 +580,14 @@ export async function getShowboxStreams(
     let proxyUrl;
     if (mediaType === "tv" && seasonNum && episodeNum) {
       proxyUrl = ossGroup
-        ? `${apiBase}/tv/${tmdbId}/oss=${ossGroup}/${seasonNum}/${episodeNum}?cookie=${encodeURIComponent(
+        ? `${DEFAULT_API_BASE}/tv/${tmdbId}/oss=${ossGroup}/${seasonNum}/${episodeNum}?cookie=${encodeURIComponent(
             uiToken
           )}`
-        : `${apiBase}/tv/${tmdbId}/${seasonNum}/${episodeNum}?cookie=${encodeURIComponent(
+        : `${DEFAULT_API_BASE}/tv/${tmdbId}/${seasonNum}/${episodeNum}?cookie=${encodeURIComponent(
             uiToken
           )}`;
     } else {
-      proxyUrl = `${apiBase}/movie/${tmdbId}?cookie=${encodeURIComponent(
+      proxyUrl = `${DEFAULT_API_BASE}/movie/${tmdbId}?cookie=${encodeURIComponent(
         uiToken
       )}`;
     }
@@ -805,7 +803,7 @@ export function selectStreamsForCache(allStreams, mediaType = "movie", opts = {}
 }
 
 // ============================================================================
-// SERVER-SIDE KV CACHE WITH TTL + EXTEND (+20M TO +3H) + DELETE
+// SERVER-SIDE KV CACHE + DYNAMIC M3U PLAYLIST BUILDER
 // ============================================================================
 async function getAppState(kv) {
   const saved = kv ? await kv.get("app:state", { type: "json" }) : null;
@@ -843,6 +841,27 @@ async function listCachedForCookie(kv, cookieId) {
   }
   items.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   return items;
+}
+
+function pickBestStreamForM3u(links = []) {
+  if (!Array.isArray(links) || links.length === 0) return null;
+  const rank = { Original: 6, ORG: 6, "4K": 5, "1440p": 4, "1080p": 3, "720p": 2, "480p": 1, "360p": 0 };
+  return [...links].sort((a, b) => (rank[b.quality] ?? -1) - (rank[a.quality] ?? -1))[0];
+}
+
+function buildM3uPlaylist(world, cachedItems) {
+  const lines = [`#EXTM3U x-tvg-url="" playlist-name="FebCineBox - ${world?.name || "World"}"`];
+  for (const item of cachedItems) {
+    const best = pickBestStreamForM3u(item.links);
+    if (!best?.url) continue;
+    const minsLeft = Math.max(1, Math.ceil(((item.expiresAt || Date.now()) - Date.now()) / 60000));
+    const group = item.type === "series" ? "Series" : "Movies";
+    const logoAttr = item.poster ? ` tvg-logo="${item.poster}"` : "";
+    const title = `${item.label} [${best.quality} · ${minsLeft}m left]`;
+    lines.push(`#EXTINF:-1${logoAttr} group-title="${group}",${title}`);
+    lines.push(best.url);
+  }
+  return lines.join("\n") + "\n";
 }
 
 async function inspectCookieQuota(rawCookie) {
@@ -945,6 +964,32 @@ export default {
     }
 
     const kv = getKv(env);
+
+    // Dynamic M3U Playlist Links (/playlist/active.m3u or /playlist/:worldId.m3u)
+    const m3uMatch = path.match(/^\/playlist\/([^/]+)\.m3u$/i);
+    if (m3uMatch && request.method === "GET") {
+      const requestedId = decodeURIComponent(m3uMatch[1]);
+      const state = await getAppState(kv);
+      const targetWorld =
+        requestedId.toLowerCase() === "active"
+          ? state.cookies.find((c) => c.id === state.activeCookieId) || state.cookies[0]
+          : state.cookies.find(
+              (c) => c.id === requestedId || c.name.toLowerCase() === requestedId.toLowerCase()
+            ) || state.cookies[0];
+
+      const cached = await listCachedForCookie(kv, targetWorld.id);
+      const body = buildM3uPlaylist(targetWorld, cached);
+
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "Content-Type": "audio/x-mpegurl; charset=utf-8",
+          "Content-Disposition": `inline; filename="${targetWorld.id}.m3u"`,
+          "Cache-Control": "no-store, no-cache, must-revalidate",
+          ...CORS_HEADERS,
+        },
+      });
+    }
 
     if (path === "/api/state" && request.method === "GET") {
       const state = await getAppState(kv);
@@ -1066,7 +1111,6 @@ export default {
       return jsonResponse({ imdbId: ext.imdbId || "" });
     }
 
-    // Catch & save ShowBox links to KV with configurable TTL (minutes)
     if (path === "/api/engine/catch" && request.method === "POST") {
       const body = await request.json();
       const {
@@ -1092,7 +1136,6 @@ export default {
 
       const mins = Math.max(20, Math.min(Number(ttlMinutes) || 60, 10080));
       const tvOrMovie = mediaType === "series" ? "tv" : "movie";
-      const apiBase = (env && env.SHOWBOX_API_BASE) || DEFAULT_API_BASE;
 
       const [{ streams, mediaInfo }, ext] = await Promise.all([
         getShowboxStreams(
@@ -1101,9 +1144,7 @@ export default {
           season ? Number(season) : null,
           episode ? Number(episode) : null,
           world.uiCookie,
-          ossGroup,
-          null,
-          apiBase
+          ossGroup
         ),
         fetchExternalIds(tmdbId, tvOrMovie),
       ]);
@@ -1160,7 +1201,6 @@ export default {
       return jsonResponse({ ok: true, record, imdbId: ext.imdbId || "" });
     }
 
-    // Extend TTL of an existing caught item (+20m up to +3h / +180m)
     if (path === "/api/cache/extend" && request.method === "POST") {
       const { key, addMinutes } = await request.json();
       if (!key) return jsonResponse({ error: "key required" }, 400);
@@ -1179,7 +1219,6 @@ export default {
       return jsonResponse({ ok: true, record: entry });
     }
 
-    // Delete caught item from server KV
     if (path === "/api/cache/item" && request.method === "DELETE") {
       const key = url.searchParams.get("key");
       if (!key) return jsonResponse({ error: "key required" }, 400);
@@ -1451,11 +1490,16 @@ function renderFebCineBoxHtml() {
       </div>
     </section>
 
-    <!-- CATCH SECTION: PLAY, TTL EXPIRY TIMER, +20M TO +3H BUTTONS, DELETE -->
     <section id="tabCached" style="display:none;">
-      <h2 style="font-size:1rem; font-weight:800; margin-bottom:10px;">
-        Catch in <span id="cachedWorldLabel">Main World</span>
-      </h2>
+      <div class="row-top" style="margin-bottom:10px;">
+        <h2 style="font-size:1rem; font-weight:800;">
+          Catch in <span id="cachedWorldLabel">Main World</span>
+        </h2>
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <button class="btn btn-sm" id="copyActiveM3uBtn">Copy Active M3U</button>
+          <button class="btn btn-sm btn-accent" id="copyWorldM3uBtn">Copy World M3U</button>
+        </div>
+      </div>
       <div id="cachedList"></div>
     </section>
   </main>
@@ -1529,6 +1573,20 @@ function renderFebCineBoxHtml() {
       el.className = \`status-banner show \${mode}\`;
       el.textContent = msg;
     }
+
+    async function copyM3uLink(worldIdOrActive) {
+      const link = \`\${location.origin}/playlist/\${encodeURIComponent(worldIdOrActive)}.m3u\`;
+      try {
+        await navigator.clipboard.writeText(link);
+        setBanner(\`Copied M3U link: \${link}\`, "ok");
+      } catch {
+        prompt("Copy this M3U playlist URL:", link);
+      }
+    }
+    window.copyM3uLink = copyM3uLink;
+
+    document.getElementById("copyActiveM3uBtn").onclick = () => copyM3uLink("active");
+    document.getElementById("copyWorldM3uBtn").onclick = () => copyM3uLink(getWorld()?.id || "world");
 
     function getContrastInk(hex) {
       const clean = String(hex || "#9B8AFB").replace("#", "");
@@ -2041,7 +2099,8 @@ function renderFebCineBoxHtml() {
             <strong>\${w.name}</strong>
             <span class="meta">(\${w.uiCookie ? "••••••••" : "Empty"})</span>
           </div>
-          <div style="display:flex; gap:5px;">
+          <div style="display:flex; gap:5px; flex-wrap:wrap;">
+            <button class="btn btn-sm" onclick="copyM3uLink('\${w.id}')">Copy M3U</button>
             <button class="btn btn-sm" onclick="startEditWorld('\${w.id}')">Edit</button>
             <button class="btn btn-sm btn-accent" onclick="switchWorld('\${w.id}'); closeModal('worldsModal');">Use</button>
           </div>
